@@ -1,0 +1,85 @@
+name: Publish release distributions
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: ${{ !github.event.deleted }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Run tests and verify a build
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Expected a version tag such as v1.4.0 or v1.4.0-rc.1"
+            exit 1
+          fi
+          python -m pip install 'jsonschema>=4,<5'
+          python -m unittest discover -s tests -v
+          python scripts/build_plugin.py
+          python scripts/verify_distribution.py "${GITHUB_REF_NAME#v}"
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Build release assets
+        run: |
+          python scripts/build_plugin.py
+          python scripts/verify_distribution.py "${GITHUB_REF_NAME#v}"
+      - name: Upload, verify and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          assets=(research-and-learn-plugin.zip research-and-learn-skills.zip SHA256SUMS)
+          gh_args=(--repo "$GITHUB_REPOSITORY")
+          # Ensure the remote tag still resolves to the commit this run built.
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$(git rev-parse HEAD)" ]]
+
+          if ! draft=$(gh release view "$tag" "${gh_args[@]}" --json isDraft --jq .isDraft); then
+            options=()
+            if [[ "$tag" == *-* ]]; then options+=(--prerelease); fi
+            gh release create "$tag" "${gh_args[@]}" --verify-tag --draft --generate-notes "${options[@]}"
+            draft=true
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release upload "$tag" "${assets[@]/#/dist/}" "${gh_args[@]}" --clobber
+          fi
+
+          downloaded=$(mktemp -d)
+          gh release download "$tag" "${gh_args[@]}" --dir "$downloaded" \
+            --pattern research-and-learn-plugin.zip --pattern research-and-learn-skills.zip --pattern SHA256SUMS
+          for asset in "${assets[@]}"; do cmp "dist/$asset" "$downloaded/$asset"; done
+          if [[ "$draft" == true ]]; then
+            [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$(git rev-parse HEAD)" ]]
+            gh release edit "$tag" "${gh_args[@]}" --verify-tag --draft=false
+          fi
