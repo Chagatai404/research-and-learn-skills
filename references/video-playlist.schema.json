@@ -1,0 +1,458 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Research and Learn video playlist",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "goal",
+    "scope",
+    "objectives",
+    "resources",
+    "modules",
+    "coverage",
+    "limitations"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "goal": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "basis",
+        "ordering",
+        "source_limitations"
+      ],
+      "properties": {
+        "basis": {
+          "enum": [
+            "supplied",
+            "proposed",
+            "mixed"
+          ]
+        },
+        "ordering": {
+          "enum": [
+            "syllabus",
+            "prerequisite",
+            "mixed"
+          ]
+        },
+        "source_limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "time_budget_minutes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      }
+    },
+    "objectives": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/objective"
+      }
+    },
+    "resources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/resource"
+      }
+    },
+    "modules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/module"
+      }
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/coverage"
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "search_log": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/id"
+      }
+    },
+    "objective": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "source_locators",
+        "priority",
+        "depth",
+        "prerequisites"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_locators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "priority": {
+          "enum": [
+            "required",
+            "supporting",
+            "optional"
+          ]
+        },
+        "depth": {
+          "enum": [
+            "explain",
+            "apply",
+            "derive",
+            "implement",
+            "evaluate"
+          ]
+        },
+        "prerequisites": {
+          "$ref": "#/$defs/ids"
+        },
+        "capability_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "provider",
+        "direct_url",
+        "evidence_url",
+        "verification",
+        "coverage_evidence",
+        "evidence_locator",
+        "checked_on",
+        "playback",
+        "access",
+        "duration_seconds"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "instructor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direct_url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uri"
+        },
+        "evidence_url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uri"
+        },
+        "verification": {
+          "enum": [
+            "direct",
+            "index-only",
+            "pending"
+          ]
+        },
+        "coverage_evidence": {
+          "enum": [
+            "content",
+            "outline",
+            "unknown"
+          ]
+        },
+        "evidence_locator": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "checked_on": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date"
+        },
+        "playback": {
+          "enum": [
+            "tested",
+            "untested",
+            "blocked"
+          ]
+        },
+        "access": {
+          "enum": [
+            "free",
+            "free-with-login",
+            "restricted",
+            "unknown"
+          ]
+        },
+        "duration_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "verification": {
+                "const": "direct"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "direct_url": {
+                "type": "string"
+              },
+              "evidence_url": {
+                "type": "string"
+              },
+              "checked_on": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "verification": {
+                "const": "index-only"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "direct_url": {
+                "type": "null"
+              },
+              "evidence_url": {
+                "type": "string"
+              },
+              "checked_on": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "resource_id",
+        "objective_ids",
+        "priority",
+        "segment",
+        "reason"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "resource_id": {
+          "$ref": "#/$defs/id"
+        },
+        "objective_ids": {
+          "$ref": "#/$defs/ids"
+        },
+        "priority": {
+          "enum": [
+            "required",
+            "optional"
+          ]
+        },
+        "segment": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "start_seconds",
+                "end_seconds",
+                "evidence_locator"
+              ],
+              "properties": {
+                "start_seconds": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "end_seconds": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "evidence_locator": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "module": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "objective_ids",
+        "tasks",
+        "readings",
+        "independent_check"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "objective_ids": {
+          "$ref": "#/$defs/ids"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/task"
+          }
+        },
+        "readings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "independent_check": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "objective_id",
+        "status",
+        "resource_ids",
+        "evidence",
+        "next_action"
+      ],
+      "properties": {
+        "objective_id": {
+          "$ref": "#/$defs/id"
+        },
+        "status": {
+          "enum": [
+            "full",
+            "partial",
+            "missing",
+            "unknown"
+          ]
+        },
+        "resource_ids": {
+          "$ref": "#/$defs/ids"
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "next_action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

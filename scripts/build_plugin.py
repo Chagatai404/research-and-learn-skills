@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "research-and-learn"
 MARKET = "research-and-learn-local"
-SKILLS = {"learn", "research", "audit", "defend", "prepare", "manimgx", "notes-to-latex"}
+SKILLS = {"learn", "research", "audit", "defend", "prepare", "manimgx", "notes-to-latex", "video-playlist"}
 DESCRIPTION = "Adaptive tutoring, reproducible research and teach-back with a shared local learner profile."
 
 
