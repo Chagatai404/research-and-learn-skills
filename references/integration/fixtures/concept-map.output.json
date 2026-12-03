@@ -1,0 +1,73 @@
+{
+  "schema_version": "1.0",
+  "skill_id": "concept-map",
+  "skill_version": "1.0.0",
+  "execution_id": "fixture-concept",
+  "status": "completed",
+  "payload": {
+    "objectives": [
+      {
+        "id": "tensor",
+        "title": "Tensor products",
+        "depth": "apply",
+        "source_refs": [
+          "source-1"
+        ]
+      },
+      {
+        "id": "composite",
+        "title": "Composite states",
+        "depth": "apply",
+        "source_refs": [
+          "source-1"
+        ]
+      }
+    ],
+    "dependency_notes": [
+      "Composite states require tensor products."
+    ],
+    "unresolved": []
+  },
+  "source_refs": [
+    "source-1"
+  ],
+  "artifact_refs": [],
+  "graph_proposals": {
+    "nodes": [
+      {
+        "id": "tensor",
+        "kind": "concept",
+        "title": "Tensor products",
+        "source_refs": [
+          "source-1"
+        ],
+        "rationale": "Mathematical prerequisite"
+      },
+      {
+        "id": "composite",
+        "kind": "concept",
+        "title": "Composite states",
+        "source_refs": [
+          "source-1"
+        ],
+        "rationale": "Learning target"
+      }
+    ],
+    "edges": [
+      {
+        "from": "composite",
+        "to": "tensor",
+        "relation": "requires",
+        "source_refs": [
+          "source-1"
+        ],
+        "rationale": "Needed to construct joint states"
+      }
+    ]
+  },
+  "evidence_proposals": [],
+  "approval_requests": [],
+  "limitations": [
+    "Synthetic contract fixture; not a source verification."
+  ]
+}

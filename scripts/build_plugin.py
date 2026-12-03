@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "research-and-learn"
 MARKET = "research-and-learn-local"
-SKILLS = {"learn", "research", "audit", "defend", "prepare", "manimgx", "notes-to-latex", "video-playlist"}
+SKILLS = {"learn", "prepare", "research", "audit", "defend", "manimgx", "notes-to-latex", "video-playlist", "concept-map", "assess", "context-assembly", "research-map", "experiment", "knowledge-transfer", "literature-review", "resource-curation", "review-scheduler"}
 DESCRIPTION = "Adaptive tutoring, reproducible research and teach-back with a shared local learner profile."
 
 
@@ -74,7 +74,7 @@ def build():
         shutil.copy2(ROOT / "docs" / "local-ollama.md", plugin / "docs/local-ollama.md")
         helpers = plugin / "scripts"
         helpers.mkdir()
-        for helper in ("profile.py", "profile_import.py", "note_edit.py"):
+        for helper in ("profile.py", "profile_import.py", "note_edit.py", "validate_skill_result.py"):
             shutil.copy2(ROOT / "scripts" / helper, helpers)
         shutil.copy2(ROOT / "LICENSE", plugin / "LICENSE")
         for host in (".codex-plugin", ".claude-plugin"):

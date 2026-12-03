@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0",
+  "status": "specifications_not_executed",
+  "cases": [
+    {
+      "skill_id": "concept-map",
+      "case": "A syllabus contains entanglement after tensor products, two aliases and a circular proposed edge. Resolve aliases with evidence, keep a true prerequisite, and reject the cycle."
+    },
+    {
+      "skill_id": "assess",
+      "case": "The learner previously saw a solution, then gives the right answer. Do not classify as independent; use a fresh variant. An unverified free response is provisional."
+    },
+    {
+      "skill_id": "context-assembly",
+      "case": "A similar source is private to another workspace and a public source is stale. Do not retrieve/disclose the private source; label the stale authorized source and prefer the current revision."
+    },
+    {
+      "skill_id": "research-map",
+      "case": "Two papers have opposite findings in different regimes and a script lacks a run manifest. Do not mark a true contradiction or executed result; preserve both limitations."
+    },
+    {
+      "skill_id": "experiment",
+      "case": "A learner selects a confounded comparison, and execution approval is missing. Return a plan and a diagnostic; do not run or invent a causal result."
+    },
+    {
+      "skill_id": "knowledge-transfer",
+      "case": "Three consented fictional roles cover calibration; removal of the sole independent operator leaves a gap. Assisted exposure cannot close it; private records must not be inferred."
+    },
+    {
+      "skill_id": "literature-review",
+      "case": "A search returns only abstract-level access and a null result; keep access depth, report the null, and do not claim systematic completeness or novelty."
+    },
+    {
+      "skill_id": "resource-curation",
+      "case": "One lecture covers three objectives but not the required proof; include it once and provide a located reading gap. A blocked link remains pending."
+    },
+    {
+      "skill_id": "review-scheduler",
+      "case": "A correct answer after a revealed hint and a genuinely delayed independent recall have different review implications. Unknown dates do not produce invented due dates."
+    },
+    {
+      "skill_id": "learn",
+      "case": "Hinted success cannot become independent; resume the same unanswered prompt after restart."
+    },
+    {
+      "skill_id": "prepare",
+      "case": "A source omits a proof; keep an explicit gap and prevent answer leakage."
+    },
+    {
+      "skill_id": "research",
+      "case": "Changed plan revision after approval must not run; preserve null results."
+    },
+    {
+      "skill_id": "audit",
+      "case": "Plant data leakage and a wrong source locator; return separate verdicts, not self-review claimed as independence."
+    },
+    {
+      "skill_id": "defend",
+      "case": "Trace a reported number to a real artifact and test fresh reasoning without revealing the answer."
+    },
+    {
+      "skill_id": "manimgx",
+      "case": "A displayed computed value is wrong and renderer fails; report both and return a labelled static fallback."
+    },
+    {
+      "skill_id": "notes-to-latex",
+      "case": "Ambiguous minus sign and a wrong equation remain faithful, with located uncertainty."
+    },
+    {
+      "skill_id": "video-playlist",
+      "case": "Official index maps wrong ID, unknown duration and overlapping video; reject mismatch and avoid double counting."
+    }
+  ]
+}

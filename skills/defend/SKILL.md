@@ -12,3 +12,7 @@ Trace one quantity backwards from a plot/table value to its output row, function
 Build rubric-backed free-response items for the relevant dimensions: derivation, baseline choice, falsifier, strongest rejection and response, code location and transformations. Follow [learn](../learn/SKILL.md) for probe, grade and delayed review. Ask one question, wait for the learner's own reconstruction, then change an assumption or context and ask for a prediction. For example: “If two groups in different folds share the same source event, which conclusion about this reported score changes?” Distinguish a missed idea from an incorrect claim about the actual code.
 
 Record the exact dimension and assistance through the shared profile. Keep unowned, practising, demonstrated and delayed retention legible in prose, with open dimensions linked to further study. The learner alone may waive ownership. A waiver grants no mastery.
+
+## Portable capability handoff
+
+For a structured integration request, use the [portable contract](../../references/integration/README.md) and registered schemas. The host owns all canonical records; return proposals rather than claiming authority. For targeted work, delegate to [assess](../assess/SKILL.md), [review-scheduler](../review-scheduler/SKILL.md) as appropriate; preserve the existing workflow, approvals and learner state. Existing standalone usage is unchanged.
