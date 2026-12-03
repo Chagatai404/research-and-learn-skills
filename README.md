@@ -1,11 +1,12 @@
 # Research and Learn
 
-Study a course or an independent subject, investigate a research question, or learn how an agent produced a result. Codex, Claude Code and tool-capable local-model hosts use the same seven skill files. The assistant tutors in chat and in your Obsidian notes. A local learner profile makes the next question depend on your previous answers.
+Study a course or an independent subject, investigate a research question, or learn how an agent produced a result. Codex, Claude Code and tool-capable local-model hosts use the same eight skill files. The assistant tutors in chat and in your Obsidian notes. A local learner profile makes the next question depend on your previous answers.
 
 ## Start
 
 - **Learn** — “Continue CENG487 from my last unanswered question. Give me one problem and let me answer in the lecture note.”
 - **Prepare** — “Prepare the next syllabus week. Connect the definitions, worked examples, derivation and practice to my course index.”
+- **Video playlist** — “Build a free video lecture checklist from my syllabus and notes, in prerequisite order. Verify the direct links and identify missing proofs.”
 - **Research** — “Investigate this question. Find the primary papers, verify the consequential claims and test the strongest alternative explanation.”
 - **Audit** — “Independently check whether this result supports this claim.”
 - **Defend** — “Walk me through the code that produced this figure, then have me reconstruct the argument.”
@@ -34,7 +35,7 @@ claude plugin install research-and-learn@research-and-learn
 
 Open a new chat after installation. To install a specific version offline, download `research-and-learn-plugin.zip` from [Releases](https://github.com/Chagatai404/research-and-learn-skills/releases), extract it into a permanent folder, and use that folder as the marketplace path. For the ZIP installation, the plugin identifier is `research-and-learn@research-and-learn-local`.
 
-**Standalone skills** — Download `research-and-learn-skills.zip` from the same release. Extract all seven `research-and-learn-*` skill directories and their sibling `research-and-learn-support` together into the host's skills directory. Codex uses `~/.agents/skills` and Claude Code uses `~/.claude/skills`. The support directory supplies the common references and helper scripts. A host that supports Agent Skills can use the same layout if it permits local file reads and Python commands. Select the desired skill, such as `research-and-learn-learn`, in a fresh session.
+**Standalone skills** — Download `research-and-learn-skills.zip` from the same release. Extract all eight `research-and-learn-*` skill directories and their sibling `research-and-learn-support` together into the host's skills directory. Codex uses `~/.agents/skills` and Claude Code uses `~/.claude/skills`. The support directory supplies the common references and helper scripts. A host that supports Agent Skills can use the same layout if it permits local file reads and Python commands. Select the desired skill, such as `research-and-learn-learn`, in a fresh session.
 
 ## Build from a clone or GitHub source ZIP
 
@@ -49,6 +50,10 @@ claude plugin install research-and-learn@research-and-learn-local
 ```
 
 Start a new host session to discover installed skills. To inspect a build in Claude Code before installing it, use `claude --plugin-dir ./dist/marketplace/plugin`. To use Ollama through Codex, run `codex --oss --local-provider ollama -m MODEL_TAG` with an installed model that supports the host's tools. Select the same plugin skill. Local models need working file and command tools for persistence. Source verification also needs a host with research tools and access to the source. An outstanding research pass can continue on another host.
+
+## Video lecture playlists
+
+Invoke `/research-and-learn:video-playlist` in Claude Code or choose Video Playlist in Codex. It maps course objectives to verified free videos, orders prerequisites, distinguishes video coverage from reading gaps, and produces a Markdown checklist. Ask for the optional versioned JSON handoff when integrating with another learning engine. See the [playlist contract](references/video-playlist.md). Watching a lecture is exposure, not independent mastery. Hosts without browsing can produce a provisional route, not a verified playlist.
 
 ## Local state and note editing
 
