@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "skill_id": "concept-map",
+  "skill_version": "1.0.0",
+  "execution_id": "fixture-concept",
+  "scope": {
+    "kind": "personal",
+    "workspace_id": "fixture-workspace",
+    "owner_user_id": "fixture-user",
+    "project_id": null
+  },
+  "goal": "Learn composite quantum states",
+  "authorized_records": [
+    {
+      "id": "source-1",
+      "kind": "source",
+      "scope": {
+        "kind": "personal",
+        "workspace_id": "fixture-workspace",
+        "owner_user_id": "fixture-user",
+        "project_id": null
+      },
+      "version": "fixture-1",
+      "locator": "synthetic example, p.1"
+    }
+  ],
+  "constraints": {
+    "purpose": "learning",
+    "token_budget": 1000,
+    "allowed_providers": [],
+    "external_search_allowed": false,
+    "execution_allowed": false
+  },
+  "parameters": {
+    "source_ids": [
+      "source-1"
+    ],
+    "existing_graph_ids": [],
+    "ordering": "prerequisite"
+  }
+}

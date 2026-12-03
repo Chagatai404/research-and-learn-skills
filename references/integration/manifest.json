@@ -1,0 +1,265 @@
+{
+  "schema_version": "1.0",
+  "skills": [
+    {
+      "id": "learn",
+      "version": "1.0.0",
+      "domain": "learning",
+      "entrypoint": "skills/learn/SKILL.md",
+      "handoffs": [
+        "assess",
+        "review-scheduler",
+        "prepare",
+        "concept-map"
+      ],
+      "required_context": [
+        "learner_context"
+      ],
+      "integration_mode": "adapter",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "prepare",
+      "version": "1.0.0",
+      "domain": "learning",
+      "entrypoint": "skills/prepare/SKILL.md",
+      "handoffs": [
+        "concept-map",
+        "resource-curation",
+        "assess",
+        "manimgx"
+      ],
+      "required_context": [
+        "sources",
+        "learner_context"
+      ],
+      "integration_mode": "adapter",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "research",
+      "version": "1.0.0",
+      "domain": "research",
+      "entrypoint": "skills/research/SKILL.md",
+      "handoffs": [
+        "literature-review",
+        "research-map",
+        "experiment",
+        "audit",
+        "defend"
+      ],
+      "required_context": [
+        "sources",
+        "artifacts"
+      ],
+      "integration_mode": "adapter",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "audit",
+      "version": "1.0.0",
+      "domain": "research",
+      "entrypoint": "skills/audit/SKILL.md",
+      "handoffs": [
+        "research-map"
+      ],
+      "required_context": [
+        "sources",
+        "artifacts"
+      ],
+      "integration_mode": "adapter",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "defend",
+      "version": "1.0.0",
+      "domain": "relay",
+      "entrypoint": "skills/defend/SKILL.md",
+      "handoffs": [
+        "assess",
+        "review-scheduler"
+      ],
+      "required_context": [
+        "learner_context",
+        "artifacts"
+      ],
+      "integration_mode": "adapter",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "manimgx",
+      "version": "1.0.0",
+      "domain": "learning",
+      "entrypoint": "skills/manimgx/SKILL.md",
+      "handoffs": [],
+      "required_context": [
+        "renderer",
+        "sources"
+      ],
+      "integration_mode": "adapter",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "notes-to-latex",
+      "version": "1.0.0",
+      "domain": "foundation",
+      "entrypoint": "skills/notes-to-latex/SKILL.md",
+      "handoffs": [],
+      "required_context": [
+        "source_pages"
+      ],
+      "integration_mode": "adapter",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "video-playlist",
+      "version": "1.0.0",
+      "domain": "learning",
+      "entrypoint": "skills/video-playlist/SKILL.md",
+      "handoffs": [
+        "concept-map"
+      ],
+      "required_context": [
+        "public_search",
+        "sources"
+      ],
+      "integration_mode": "adapter",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "concept-map",
+      "version": "1.0.0",
+      "domain": "learning",
+      "entrypoint": "skills/concept-map/SKILL.md",
+      "handoffs": [
+        "context-assembly"
+      ],
+      "required_context": [
+        "sources"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "assess",
+      "version": "1.0.0",
+      "domain": "learning",
+      "entrypoint": "skills/assess/SKILL.md",
+      "handoffs": [
+        "concept-map"
+      ],
+      "required_context": [
+        "learner_context",
+        "rubric"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "context-assembly",
+      "version": "1.0.0",
+      "domain": "foundation",
+      "entrypoint": "skills/context-assembly/SKILL.md",
+      "handoffs": [],
+      "required_context": [
+        "authorized_records"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "research-map",
+      "version": "1.0.0",
+      "domain": "research",
+      "entrypoint": "skills/research-map/SKILL.md",
+      "handoffs": [
+        "context-assembly"
+      ],
+      "required_context": [
+        "sources"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "experiment",
+      "version": "1.0.0",
+      "domain": "research",
+      "entrypoint": "skills/experiment/SKILL.md",
+      "handoffs": [
+        "research-map",
+        "assess"
+      ],
+      "required_context": [
+        "approved_tools",
+        "artifacts"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "knowledge-transfer",
+      "version": "1.0.0",
+      "domain": "relay",
+      "entrypoint": "skills/knowledge-transfer/SKILL.md",
+      "handoffs": [
+        "concept-map",
+        "research-map",
+        "assess",
+        "resource-curation"
+      ],
+      "required_context": [
+        "consented_team_coverage",
+        "artifacts"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "literature-review",
+      "version": "1.0.0",
+      "domain": "research",
+      "entrypoint": "skills/literature-review/SKILL.md",
+      "handoffs": [
+        "context-assembly",
+        "research-map"
+      ],
+      "required_context": [
+        "public_search",
+        "sources"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "resource-curation",
+      "version": "1.0.0",
+      "domain": "learning",
+      "entrypoint": "skills/resource-curation/SKILL.md",
+      "handoffs": [
+        "concept-map",
+        "video-playlist"
+      ],
+      "required_context": [
+        "public_search",
+        "sources"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    },
+    {
+      "id": "review-scheduler",
+      "version": "1.0.0",
+      "domain": "learning",
+      "entrypoint": "skills/review-scheduler/SKILL.md",
+      "handoffs": [
+        "assess"
+      ],
+      "required_context": [
+        "learner_context"
+      ],
+      "integration_mode": "structured",
+      "authority": "proposal_only"
+    }
+  ]
+}

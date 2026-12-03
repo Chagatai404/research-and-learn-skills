@@ -28,3 +28,7 @@ python scripts/profile.py resume ceng487/composite-states
 ```
 
 If the learner requests help, save `python scripts/profile.py hint factor-001 hinted` before showing the hint, or use `revealed` before giving the solution. On another host use the saved assistance and rubric when grading. Preserve the exact submitted response even if it contains an error.
+
+## Portable capability handoff
+
+For a structured integration request, use the [portable contract](../../references/integration/README.md) and registered schemas. The host owns all canonical records; return proposals rather than claiming authority. For targeted work, delegate to [assess](../assess/SKILL.md), [review-scheduler](../review-scheduler/SKILL.md), [prepare](../prepare/SKILL.md), [concept-map](../concept-map/SKILL.md) as appropriate; preserve the existing workflow, approvals and learner state. Existing standalone usage is unchanged.

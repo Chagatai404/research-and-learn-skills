@@ -1,6 +1,6 @@
 # Research and Learn
 
-Study a course or an independent subject, investigate a research question, or learn how an agent produced a result. Codex, Claude Code and tool-capable local-model hosts use the same eight skill files. The assistant tutors in chat and in your Obsidian notes. A local learner profile makes the next question depend on your previous answers.
+Study a course or an independent subject, investigate a research question, or learn how an agent produced a result. Codex, Claude Code and tool-capable local-model hosts use the same seventeen skill files. The assistant tutors in chat and in your Obsidian notes. A local learner profile makes the next question depend on your previous answers.
 
 ## Start
 
@@ -35,7 +35,7 @@ claude plugin install research-and-learn@research-and-learn
 
 Open a new chat after installation. To install a specific version offline, download `research-and-learn-plugin.zip` from [Releases](https://github.com/Chagatai404/research-and-learn-skills/releases), extract it into a permanent folder, and use that folder as the marketplace path. For the ZIP installation, the plugin identifier is `research-and-learn@research-and-learn-local`.
 
-**Standalone skills** — Download `research-and-learn-skills.zip` from the same release. Extract all eight `research-and-learn-*` skill directories and their sibling `research-and-learn-support` together into the host's skills directory. Codex uses `~/.agents/skills` and Claude Code uses `~/.claude/skills`. The support directory supplies the common references and helper scripts. A host that supports Agent Skills can use the same layout if it permits local file reads and Python commands. Select the desired skill, such as `research-and-learn-learn`, in a fresh session.
+**Standalone skills** — Download `research-and-learn-skills.zip` from the same release. Extract all seventeen `research-and-learn-*` skill directories and their sibling `research-and-learn-support` together into the host's skills directory. Codex uses `~/.agents/skills` and Claude Code uses `~/.claude/skills`. The support directory supplies the common references and helper scripts. A host that supports Agent Skills can use the same layout if it permits local file reads and Python commands. Select the desired skill, such as `research-and-learn-learn`, in a fresh session.
 
 ## Build from a clone or GitHub source ZIP
 
@@ -54,6 +54,20 @@ Start a new host session to discover installed skills. To inspect a build in Cla
 ## Video lecture playlists
 
 Invoke `/research-and-learn:video-playlist` in Claude Code or choose Video Playlist in Codex. It maps course objectives to verified free videos, orders prerequisites, distinguishes video coverage from reading gaps, and produces a Markdown checklist. Ask for the optional versioned JSON handoff when integrating with another learning engine. See the [playlist contract](references/video-playlist.md). Watching a lecture is exposure, not independent mastery. Hosts without browsing can produce a provisional route, not a verified playlist.
+
+## Additional portable capabilities
+
+- **concept-map** — Extract and reconcile source-grounded concepts, measurable capabilities and prerequisite dependencies; build or audit a learning graph without granting mastery.
+- **assess** — Design or grade independent learning assessments, diagnostic probes, derivations, implementation and transfer tasks; preserve assistance and provisional evidence.
+- **context-assembly** — Assemble bounded, permission-filtered, purpose-specific context from authorized source, graph, learning and research records; audit omissions and freshness.
+- **research-map** — Extract, reconcile and audit typed research graph proposals from papers, code, notebooks, runs, hypotheses, claims, tasks and decisions.
+- **experiment** — Design, review or execute a bounded, reproducible scientific experiment or interactive learning investigation under explicit authorization.
+- **knowledge-transfer** — Plan Relay-style evidence-based handoffs, task dependency coverage and counterfactual knowledge continuity; assess recipients without exposing private learning records.
+- **literature-review** — Perform transparent scoped literature discovery, evidence extraction, critical synthesis, contradiction and research-gap candidate mapping.
+- **resource-curation** — Discover and sequence verified educational resources across videos, textbooks, papers, exercises and simulations for course or research learning objectives.
+- **review-scheduler** — Plan adaptive retrieval, spaced review and independent transfer based on versioned observed learning evidence, recency and learner constraints.
+
+The existing experience-level skills compose these capabilities. For future learning/research application integration, see the [portable integration contract](references/integration/README.md), [registry](references/integration/manifest.json), input/output schemas and synthetic evaluation cases. No application runtime or graph store is required for standalone use. The optional envelope validator requires jsonschema; the plugin build itself does not. Never publish real learner or research state in evaluation fixtures.
 
 ## Local state and note editing
 

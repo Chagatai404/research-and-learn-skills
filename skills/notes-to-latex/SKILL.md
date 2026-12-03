@@ -26,3 +26,6 @@ Do not build or require OCR, an AI API, or a LaTeX compiler. Use
 the `prepare` skill's visual rules ([Prepare](../prepare/SKILL.md)) if diagram recreation is requested.
 Transcription alone does not invoke tutoring or the research cycle.
 
+## Portable capability handoff
+
+For a structured integration request, use the [portable contract](../../references/integration/README.md) and registered schemas. The host owns all canonical records; return proposals rather than claiming authority. Preserve the existing workflow and distinguish verified artifacts from proposed output. Existing standalone usage is unchanged.

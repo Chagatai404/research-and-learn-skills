@@ -22,3 +22,7 @@ Read [playlist contract](../../references/video-playlist.md), [study notes](../.
 9. Return Markdown by default; optionally emit a JSON companion using the schema for app/graph import. Save to a requested vault only via the existing note-edit workflow, preserving original notes. Hand off to prepare for missing derivations or learn for active assessment; merely recommending or watching a lecture changes no mastery.
 
 See the contract for verification labels, output structure, integration boundaries and acceptance cases.
+
+## Portable capability handoff
+
+For a structured integration request, use the [portable contract](../../references/integration/README.md) and registered schemas. The host owns all canonical records; return proposals rather than claiming authority. For targeted work, delegate to [concept-map](../concept-map/SKILL.md) as appropriate; preserve the existing workflow, approvals and learner state. Existing standalone usage is unchanged.
