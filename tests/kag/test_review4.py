@@ -221,6 +221,20 @@ class CredentialNameTests(Base):
         self.assertEqual(indexed, ["lecture.md", "tokenization.md"])
         self.assertEqual(store.ask(self.kag, "MARKER")["passages"], [])
 
+    def test_study_files_named_after_algorithms_are_indexed_and_skips_are_listed(self):
+        study = ["lecture_dsa.md", "CS201_DSA.md", "week1_dsa.html", "hw2_rsa.tex", "chapter7_rsa.md",
+                 "notes_ecdsa.md", "exam.key.md", "linear.key.ideas.md", "calculus.env.md", "sorting_dsa.txt"]
+        for name in study:
+            self.write("S", name, "ordinary study text")
+        self.write("S", "server_rsa.txt", "MARKER")
+        self.write("S", "sub/id_rsa.txt", "MARKER")
+        self.register("S")
+        result = store.ingest(self.kag)
+        self.assertEqual(result["protected_names"], ["server_rsa.txt", "sub/id_rsa.txt"])
+        with closing(sqlite3.connect(self.kag)) as db:
+            indexed = {r[0] for r in db.execute("SELECT relpath FROM document")}
+        self.assertEqual(indexed, set(study))
+
     def test_credential_folder_stays_excluded_when_included_by_name(self):
         self.write("S", ".ssh/notes.md", "MARKER")
         store.add_source(self.kag, self.base / "src-S", "course", "S", include=["**/.ssh/**"])

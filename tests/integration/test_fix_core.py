@@ -118,21 +118,35 @@ class LegacyMergeGraph(FixCoreBase):
         self.assertEqual(sorted(m for _, m in groups), ["c", "d"])
         self.assertEqual(len(groups), 2)
 
-    def test_profile_already_merged_into_a_cycle_gets_recoverable_error(self):
-        for ident in ("a", "b"):
-            self.admit("capability", ident)
-        self.requires("a", "g", "b")
+    def merge_as_older_version(self, source, target):
+        """Run only what a 1.3.x host runs: the legacy merge, without the workspace check."""
         from runtime.knowledge import store
         with closing(store.open_store(self.db)) as db:
-            store.profile_module().merge(db, "a", "b")  # what 1.3.x allowed
+            store.profile_module().merge(db, source, target)
             db.commit()
-        err = self.ws("status", fail=True)
-        self.assertIn("cycle", err)
-        self.assertIn("restore", err)
-        from runtime.knowledge import store as s2
-        import sqlite3
-        raw = sqlite3.connect(self.db)
-        try:
-            self.assertEqual(raw.execute("SELECT status FROM rl_node WHERE id='a'").fetchone()[0], "admitted")
-        finally:
-            raw.close()
+
+    def test_goal_named_like_its_capability_is_not_a_cycle(self):
+        for ident in ("qft", "old", "new"):
+            self.admit("capability", ident)
+        self.ws("goal", "add", "qft", "Learn QFT", "--target", "qft")
+        self.legacy("merge", "old", "new")
+        self.assertNotIn("blocked_merges", self.ws("status"))
+        self.assertTrue(self.ws("next", "qft")["status"])
+
+    def test_merge_conflict_from_an_older_version_never_locks_the_profile(self):
+        for ident in ("a", "b", "c", "d"):
+            self.admit("capability", ident)
+        self.requires("a", "g", "b")
+        self.ws("goal", "add", "goal", "Learn a", "--target", "a")
+        self.ws("goal", "add", "other", "Learn c", "--target", "c")
+        self.merge_as_older_version("a", "b")
+        self.merge_as_older_version("c", "d")
+        blocked, = self.ws("status")["blocked_merges"]
+        self.assertEqual((blocked["capability"], blocked["merged_into"]), ("a", "b"))
+        self.assertIn("cycle", blocked["reason"])
+        self.assertIn("restore", blocked["reason"])
+        self.assertEqual(self.ws("next", "other")["actions"][0]["target"], "d")  # the sound merge was followed
+        self.assertTrue(self.ws("next", "goal")["status"])
+        bundle = self.db.parent / "bundle.zip"
+        self.ws("export", str(bundle))
+        self.assertTrue(bundle.is_file())

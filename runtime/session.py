@@ -105,6 +105,7 @@ def document_status(db, attempt: str, vault) -> dict:
             "seconds_since_last_local_change": round(state["newest_mtime_age_s"], 1),
             "pages": pages, "pages_with_ink": sum(1 for p in pages if p["strokes"]),
             "awaiting_metadata": state["awaiting_metadata"], "missing_assets": state["missing_assets"], "conflicts": state["conflict_files"],
+            "kept_ink": state["kept_ink"],
             "remote_sync": "unknown: confirm on the tablet that every page shows your final work"}
 
 
@@ -165,7 +166,8 @@ def verify_registered_snapshot(artifacts):
         raise ValueError(f"invalid registered snapshot: {error}") from error
 
 
-def freeze_submission(db, attempt: str, vault, state_dir, confirm_complete: bool) -> dict:
+def freeze_submission(db, attempt: str, vault, state_dir, confirm_complete: bool,
+                      accept_kept_ink: bool = False) -> dict:
     """Explicit submission: freeze an immutable, hash-identified snapshot of the notebook."""
     if not confirm_complete:
         raise ValueError("Submission needs the learner's confirmation that every page is written and synced "
@@ -187,7 +189,8 @@ def freeze_submission(db, attempt: str, vault, state_dir, confirm_complete: bool
         manifest = _sealed_snapshot(dest, current["revision"], art)
     else:
         manifest = snapshot.take(vault, art["notebook"], dest,
-                                 expected={art["worksheet"]: art["worksheet_sha256"]})
+                                 expected={art["worksheet"]: art["worksheet_sha256"]},
+                                 accept_kept_ink=accept_kept_ink)
     images = [str(within(dest, record["file"])) for record in manifest["images"]]
     ink = sum(p["strokes"] for p in manifest["pages"])
     store.update_session(db, art["session"], "submitted", {

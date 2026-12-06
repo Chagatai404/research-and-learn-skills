@@ -159,7 +159,7 @@ def _run(tool: str, args: list[str], stream=None, *, limit=None, input_limit=Non
             part = pipe.read(65536)
             if not part:
                 return
-            if len(buffer) < cap:
+            if len(buffer) <= cap:
                 buffer.extend(part[:cap - len(buffer) + 1])
                 if reason and len(buffer) > cap:
                     kill(reason)

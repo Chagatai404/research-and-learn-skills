@@ -5,13 +5,14 @@ import os
 import stat
 from pathlib import Path
 
-# Protection is by NAME only: nothing inspects file contents. Patterns match the whole file name
-# at any depth, so text and backup copies such as ``id_ed25519.txt`` or ``private.key.md`` are caught.
+# Protection is by NAME only: nothing inspects file contents. Patterns match the whole file name at
+# any depth, so copies such as ``id_ed25519.txt`` are caught. "RSA", "DSA" and "key" are also ordinary
+# study words: for loose names only plain-text copies count, so ``week3_rsa.tex`` stays searchable.
 HARD_FILES = (
-    ".env*", "*.env", "*.env.*", ".dev.vars", "*.pem", "*.pem.*", "*.key", "*.key.*",
+    ".env*", "*.env", "*.env.txt", ".dev.vars", "*.pem", "*.pem.*", "*.key", "*.key.txt",
     "*.p12*", "*.pfx*", "*.ppk*", "*.jks*", "*.keystore*", "*.kdbx*", "*.gpg", "*.gpg.*", "*.asc.*",
     "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "id_xmss*",
-    "*_rsa", "*_rsa.*", "*_dsa", "*_dsa.*", "*_ecdsa", "*_ecdsa.*", "*_ed25519", "*_ed25519.*",
+    "*_rsa", "*_rsa.txt", "*_ecdsa", "*_ecdsa.txt", "*_ed25519", "*_ed25519.txt",
     "authorized_keys*", "known_hosts*", ".netrc*", "_netrc*", ".npmrc*", ".pypirc*", ".pgpass*",
     ".git-credentials*", ".htpasswd*", "*credential*", "*secret*",
     "*.sqlite*", "*.db", "*.lock", "*.jsonl",
@@ -73,7 +74,7 @@ def is_link(info) -> bool:
     )
 
 
-def walk(root: Path, include, exclude, formats, on_error):
+def walk(root: Path, include, exclude, formats, on_error, on_protected=lambda relpath: None):
     explicitly_included = {part.casefold() for glob in include for part in glob.split("/")}
     pending = [root]
     while pending:
@@ -95,9 +96,11 @@ def walk(root: Path, include, exclude, formats, on_error):
                         if entry.is_dir(follow_symlinks=False):
                             if not name.startswith(".") or name in explicitly_included:
                                 pending.append(path)
-                        elif (suffix in formats and not any(fnmatch.fnmatchcase(name, p) for p in HARD_FILES)
-                              and (not include or matches(relpath, include))):
-                            yield path, relpath, suffix
+                        elif suffix in formats and (not include or matches(relpath, include)):
+                            if any(fnmatch.fnmatchcase(name, p) for p in HARD_FILES):
+                                on_protected(relpath)
+                            else:
+                                yield path, relpath, suffix
                     except OSError as exc:
                         on_error(path, exc)
         except FileNotFoundError:

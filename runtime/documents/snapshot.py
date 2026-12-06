@@ -10,6 +10,7 @@ from pathlib import Path
 from runtime.contracts import canonical_json, payload_hash
 
 from . import finenotes
+from .device_merge import KEPT_INK
 from ._limits import BudgetExceeded, CaptureBudget, MAX_ASSETS, MAX_PAGES, limit
 from ._paths import _same_path, make_dirs, publish, publish_directory, read_stable, root_dir, staging_dir, within
 
@@ -74,11 +75,12 @@ def _gather(vault, folder_rel, budget, *, render=False):
     }
     files = {f"vault/{path}": content for path, content in (raw | assets).items()}
     conflicts = [warning for warning in notebook["warnings"]
-                 if "outside the worksheet page view" not in warning]
+                 if "outside the worksheet page view" not in warning and not warning.endswith(KEPT_INK)]
+    kept = [warning for warning in notebook["warnings"] if warning.endswith(KEPT_INK)]
     state = {
         "revision": payload_hash({key: manifest[key] for key in ("notebook", "files", "assets")}),
         "newest_mtime_age_s": max(0, (time.time_ns() - max(mtimes.values(), default=0)) / 1e9),
-        "missing_assets": missing, "conflict_files": conflicts, "awaiting_metadata": notebook["awaiting_metadata"],
+        "missing_assets": missing, "conflict_files": conflicts, "kept_ink": kept, "awaiting_metadata": notebook["awaiting_metadata"],
     }
     return state, manifest, files | renders, notebook["pages"]
 
@@ -88,12 +90,18 @@ def status(vault_root, folder_rel):
     return _gather(root_dir(vault_root), folder_rel, CaptureBudget())[0]
 
 
-def _assert_coherent(state):
+def _assert_coherent(state, accept_kept_ink=False):
     if state["missing_assets"] or state["conflict_files"]:
         problems = state["missing_assets"] + state["conflict_files"]
         raise ValueError("Incomplete local notebook: " + ", ".join(problems))
     if state["awaiting_metadata"]:
         raise ValueError("Device page metadata is pending; wait for sync: " + ", ".join(state["awaiting_metadata"]))
+    if state["kept_ink"] and not accept_kept_ink:
+        raise ValueError(
+            "Ink was erased on one device while another device was changing it, so the submission still contains it. "
+            "This is not a sync delay. If that ink belongs in the answer, or does no harm, submit again with "
+            "--accept-kept-ink. Otherwise erase it again on the tablet, let it sync, and submit. Details: "
+            + ", ".join(state["kept_ink"]))
 
 
 def _verify_expected(vault, manifest, expected):
@@ -180,7 +188,7 @@ def _compose(stage, pages, manifest, budget):
         raise ValueError("Could not remove temporary PDF rasters")
 
 
-def take(vault_root, folder_rel, dest_dir, *, expected=None, images=True):
+def take(vault_root, folder_rel, dest_dir, *, expected=None, images=True, accept_kept_ink=False):
     """Seal a coherent notebook and its assessment images in a new directory."""
     target = Path(dest_dir).absolute()
     parent = root_dir(target.parent)
@@ -191,7 +199,7 @@ def take(vault_root, folder_rel, dest_dir, *, expected=None, images=True):
     budget = CaptureBudget()
     state, manifest, files, pages = _gather(vault, folder_rel, budget, render=True)
     _verify_expected(vault, manifest, expected)
-    _assert_coherent(state)
+    _assert_coherent(state, accept_kept_ink)
     with staging_dir(parent) as (stage, identity):
         for relative in sorted(files):
             _same_path(stage, identity)
@@ -207,7 +215,7 @@ def take(vault_root, folder_rel, dest_dir, *, expected=None, images=True):
         del pages
         fresh, evidence, _, _pages = _gather(vault, folder_rel, CaptureBudget())
         _verify_expected(vault, evidence, expected)
-        _assert_coherent(fresh)
+        _assert_coherent(fresh, accept_kept_ink)
         if fresh["revision"] != state["revision"]:
             raise ValueError("Notebook changed during snapshot capture")
         manifest["revision"] = state["revision"]

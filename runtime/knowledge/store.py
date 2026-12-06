@@ -210,11 +210,13 @@ def _needs_backup(path: Path) -> bool:
 
 
 def _workspace_edges(db):
-    """Required edges of every scoped workspace graph as (scope, parent, child)."""
+    """Required edges of every scoped workspace graph as (scope, parent, child).
+
+    Goals are left out: nothing can require a goal, and a goal may share its ID with a capability.
+    """
     yield from db.execute(
         "SELECT m.scope, m.target, m.member FROM rl_group_member m JOIN rl_group g "
         "ON g.scope=m.scope AND g.target=m.target AND g.grp=m.grp WHERE g.optional=0")
-    yield from db.execute("SELECT g.scope, t.goal, t.target FROM rl_goal_target t JOIN rl_goal g ON g.id=t.goal")
 
 
 def _assert_acyclic_after(db, renames: dict) -> None:
@@ -234,9 +236,9 @@ def _assert_acyclic_after(db, renames: dict) -> None:
                 for child in children:
                     if state.get(child) == 1:
                         raise ValueError(
-                            f"Legacy merge would make workspace prerequisite cycle {node} -> {child} in scope "
-                            f"{scope!r}. Remove the requirement between the two capabilities first, or restore the "
-                            "profile from a backup made before the merge (profile.py backup/restore).")
+                            f"Merging these capabilities would make a prerequisite cycle {node} -> {child} in scope "
+                            f"{scope!r}. Keep them separate. If an older version has already merged them, restore "
+                            "a backup made before the merge (profile.py restore).")
                     if child not in state:
                         state[child] = 1
                         stack.append((child, iter(sorted(edges.get(child, ())))))
@@ -252,22 +254,37 @@ def check_legacy_merge(db, source: str, target: str) -> None:
         _assert_acyclic_after(db, {source: target})
 
 
+def _unfollowed_merges(db) -> list:
+    return db.execute(
+        "SELECT n.id, a.cap FROM rl_node n JOIN alias a ON a.name=n.id "
+        "WHERE n.kind='capability' AND n.status='admitted' AND a.cap!=n.id "
+        "AND NOT EXISTS(SELECT 1 FROM capability c WHERE c.id=n.id) ORDER BY n.id").fetchall()
+
+
+def blocked_merges(db) -> list:
+    """Merges by an older host that the workspace could not follow, with the reason."""
+    blocked = []
+    for old, new in _unfollowed_merges(db):
+        try:
+            _assert_acyclic_after(db, {old: new})
+        except ValueError as error:
+            blocked.append({"capability": old, "merged_into": new, "reason": str(error)})
+    return blocked
+
+
 def _reconcile_legacy_merges(db) -> None:
     """Follow capabilities merged by legacy `profile.py merge` (old ID kept as an alias).
 
     Goal targets and requirement groups move to the surviving capability, so its evidence keeps
     counting; the stale workspace node is archived. Runs on every open and is idempotent. The
-    whole rewrite is validated first and applied in the caller's transaction, so a conflict
-    leaves the profile untouched.
+    rewrite runs in the caller's transaction. A merge that would create a prerequisite cycle is left
+    as it is and reported by `blocked_merges`, so the profile still opens and can be exported.
     """
-    merged = db.execute(
-        "SELECT n.id, a.cap FROM rl_node n JOIN alias a ON a.name=n.id "
-        "WHERE n.kind='capability' AND n.status='admitted' AND a.cap!=n.id "
-        "AND NOT EXISTS(SELECT 1 FROM capability c WHERE c.id=n.id)").fetchall()
-    if not merged:
-        return
-    _assert_acyclic_after(db, {old: new for old, new in merged})
-    for old, new in merged:
+    for old, new in _unfollowed_merges(db):
+        try:
+            _assert_acyclic_after(db, {old: new})
+        except ValueError:
+            continue
         db.execute("UPDATE OR IGNORE rl_goal_target SET target=? WHERE target=?", (new, old))
         db.execute("DELETE FROM rl_goal_target WHERE target=?", (old,))
         for scope, grp in db.execute("SELECT scope, grp FROM rl_group WHERE target=?", (old,)).fetchall():

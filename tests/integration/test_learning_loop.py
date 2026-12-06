@@ -38,7 +38,7 @@ class LearningLoopTest(unittest.TestCase):
                                       ("rank", "Compute the Schmidt rank of a pure state", 20),
                                       ("factor", "Factor a two-qubit state into a product", 25),
                                       ("separable", "Decide separability of a pure two-qubit state", 10)):
-            result = self.cli("admit", "capability", ident, title, "--source", "CENG487 lecture 4",
+            result = self.cli("admit", "capability", ident, title, "--source", "QC101 lecture 4",
                               "--purpose", "goal_routing", "--minutes", str(minutes))
             self.assertEqual(result["status"], "admitted", result)
         self.cli("requires", "separable", "via-rank", "rank", "composite", "--source", "lecture 4 p.12")

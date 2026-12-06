@@ -423,6 +423,7 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False)
                             "needs_transcription", "errors", "extractions"), 0)
     tools = extract.detect_tools()
     removed = []
+    protected = []
     with connect(path, write=not dry_run) as db:
         if pdf_override:
             db.execute("INSERT OR REPLACE INTO transcribe_override(pattern, mode) VALUES (?, ?)", pdf_override)
@@ -443,7 +444,7 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False)
                 inaccessible.append(path)
 
             for file, relpath, suffix in paths.walk(root, entry["include"], entry["exclude"],
-                                                   extract.FORMATS, on_error):
+                                                   extract.FORMATS, on_error, protected.append):
                 if pdf_override and (suffix != "pdf" or not _matches_pdf_rule(file, relpath, pdf_override[0])):
                     continue
                 try:
@@ -469,7 +470,7 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False)
                 invalidate_links(db, document)
             db.executemany("DELETE FROM chunk WHERE document = ?", removed)
             db.executemany("DELETE FROM document WHERE id = ?", removed)
-    return {**counts, "removed": len(removed), "dry_run": dry_run,
+    return {**counts, "removed": len(removed), "protected_names": sorted(protected), "dry_run": dry_run,
             "seconds": round(time.perf_counter() - started, 6)}
 
 

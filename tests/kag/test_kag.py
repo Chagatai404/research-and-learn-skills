@@ -89,7 +89,7 @@ class KAGTests(unittest.TestCase):
         self.write("one.md", "ortak öğrenme çözümlemesi")
         self.write("other/two.txt", "ortak öğrenme çözümlemesi", second)
         first = self.add()
-        self.add(second, "STAT303")
+        self.add(second, "STAT202")
         self.assertEqual(len(self.run_cli("sources", "list")["sources"]), 2)
         with patch.object(extract, "extract", wraps=extract.extract) as extractor:
             result = self.run_cli("ingest")
@@ -97,10 +97,10 @@ class KAGTests(unittest.TestCase):
         for query in ("öğrenme", "ogrenme"):
             both, = self.run_cli("ask", query)["passages"]  # identical files: one passage, two locations
             self.assertEqual(sorted([both["locator"], *both["duplicate_locators"]]), ["one.md", "other/two.txt"])
-            passage, = self.run_cli("ask", query, "--scope-id", "STAT303")["passages"]
+            passage, = self.run_cli("ask", query, "--scope-id", "STAT202")["passages"]
             self.assertEqual(passage["locator"], "other/two.txt")
             self.assertEqual(passage["source"], str(second.resolve()))
-            self.assertEqual(passage["scope"], {"kind": "course", "id": "STAT303"})
+            self.assertEqual(passage["scope"], {"kind": "course", "id": "STAT202"})
             self.assertEqual(passage["transcription"], "text-layer")
         self.run_cli("sources", "remove", str(first["id"]))
         self.assertEqual(len(self.run_cli("ask", "ogrenme")["passages"]), 1)

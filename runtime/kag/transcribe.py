@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from runtime.contracts import STATE_DIR_NAME, payload_hash
 from runtime.documents import finenotes, snapshot
+from runtime.documents.device_merge import KEPT_INK
 from runtime.documents._paths import publish, publish_directory, read_stable, staging_dir, within
 
 from . import extract, paths, store
@@ -184,8 +185,9 @@ def notebook_pages(root, note):
     _check_sidecars(note.parent)
     notebook = finenotes.read_notebook(anchor, note.parent.relative_to(anchor).as_posix())
     snapshot._assert_coherent({"missing_assets": [], "conflict_files": [
-        warning for warning in notebook["warnings"] if "outside the worksheet page view" not in warning
-    ], "awaiting_metadata": notebook["awaiting_metadata"]})
+        warning for warning in notebook["warnings"]
+        if "outside the worksheet page view" not in warning and not warning.endswith(KEPT_INK)
+    ], "kept_ink": [], "awaiting_metadata": notebook["awaiting_metadata"]})
     hashes = {}
     pages = []
     for page in notebook["pages"]:

@@ -50,11 +50,13 @@ directories require an explicitly named include segment, such as
 `**/.reading/**`. Credential-like files, databases, build and dependency
 directories, and Obsidian metadata are always excluded. This protection is
 based on names only and never inspects file contents. It covers common SSH
-key names (`id_rsa*`, `id_ed25519*`, `*_ed25519` and similar, with text or
-backup suffixes), `.env*`, `*.pem*`, `*.key*`, keystores, `.netrc`, `.npmrc`,
+key names (`id_rsa*`, `id_ed25519*`, and names such as `server_rsa` or
+`server_rsa.txt`), `.env*`, `*.pem*`, `*.key`, `*.key.txt`, keystores, `.netrc`, `.npmrc`,
 `.pypirc`, `*credential*`, `*secret*`, and the folders `.ssh`, `.aws`,
 `.gnupg`, `.azure`, `.kube` and `.docker`. A sensitive note under any other
-name is not detected: keep it outside registered sources or add an `--exclude`
+name is not detected. `kag ingest` lists every document it skipped for its
+name under `protected_names`; rename a study file to index it. Keep other
+sensitive notes outside registered sources or add an `--exclude`
 pattern for it. Symbolic links and
 Windows reparse points within source trees are skipped.
 
@@ -120,8 +122,8 @@ mark illegible passages, and describe each diagram in one line. Each
 `batch.json` entry contains a page key, an image filename relative to the
 batch directory, a source locator, and a scope ID.
 
-The submission is a JSON array. Use the exported page key and include
-`text`, `confidence` (`high`, `medium`, or `low`), and a boolean `blank`.
+The submission is a JSON array. Each entry has `page_key` (copied from
+`batch.json`), `text`, `confidence` (`high`, `medium`, or `low`), and a boolean `blank`.
 Provide empty text for a blank page. A batch can contain up to 100 pages, and
 each transcript can contain up to 64 KiB of UTF-8 text. An identical submission
 is a no-op. Submit revised text with `--replace` to retain the prior revision

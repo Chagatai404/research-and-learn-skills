@@ -60,7 +60,7 @@ class DocumentLoopTest(unittest.TestCase):
         return json.loads(proc.stdout)
 
     def test_worksheet_to_committed_evidence(self):
-        self.cli("admit", "capability", "mle", "Derive a maximum likelihood estimator", "--source", "STAT303 wk9",
+        self.cli("admit", "capability", "mle", "Derive a maximum likelihood estimator", "--source", "STAT202 wk9",
                  "--purpose", "goal_routing")
         self.cli("goal", "add", "stat-mle", "Maximum likelihood", "--target", "mle")
         valid_spec = self.spec.read_text(encoding="utf-8")

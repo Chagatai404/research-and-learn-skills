@@ -64,6 +64,9 @@ Every new assessment or correction rechecks affected evidence-based and explicit
 3. When the learner says they are done and every page shows on the tablet, run
    `snapshot ATTEMPT --vault VAULT --confirm-complete`. This freezes an immutable copy and returns
    page images when Pillow and Poppler are available. Otherwise request a typed answer if the source PDF and ink previews cannot be assessed together.
+   If it reports ink that was erased on one device while another was changing it, ask the learner whether that ink belongs in the answer.
+   Add `--accept-kept-ink` only when they accept it. Otherwise they erase it again and let it sync.
+   `abandon ATTEMPT --reason TEXT` closes an attempt that will not be finished. It records no evidence and cannot be reopened.
 4. Read the page images. Transcribe faithfully. If any reading is uncertain, set
    `transcription_confidence: uncertain` and ask the learner. The runtime refuses to grade
    uncertain transcriptions. If the host cannot view images, say so and request typed answers

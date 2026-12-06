@@ -171,6 +171,8 @@ def build_parser():
     snap.add_argument("--state-dir", type=Path, default=STATE_DIR)
     snap.add_argument("--confirm-complete", action="store_true",
                       help="Learner confirmed every page is written and synced")
+    snap.add_argument("--accept-kept-ink", action="store_true",
+                      help="Learner accepts ink that one device erased while another was changing it")
 
     commands = _workspace_commands()
     if commands is not None:
@@ -279,6 +281,9 @@ def _dispatch_db(db, args, today) -> dict:
         result = {"graph_revision": store.graph_revision(db), "goals": store.goals(db),
                   "pending": store.pending_attempts(db),
                   "recent_sessions": store.sessions(db, 5)}
+        blocked = store.blocked_merges(db)
+        if blocked:
+            result["blocked_merges"] = blocked
         if getattr(args, "vault", None):
             from runtime.workspace import provision
             from runtime.workspace.vault import vault_root
@@ -306,7 +311,8 @@ def _dispatch_db(db, args, today) -> dict:
         return session.document_status(db, args.attempt, args.vault)
     if args.cmd == "snapshot":
         from runtime import session
-        return session.freeze_submission(db, args.attempt, args.vault, args.state_dir, args.confirm_complete)
+        return session.freeze_submission(db, args.attempt, args.vault, args.state_dir, args.confirm_complete,
+                                         args.accept_kept_ink)
     raise ValueError(f"unknown command {args.cmd}")
 
 

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 _DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 _MAX_NUMBER_DIGITS = 1000
+KEPT_INK = "the write was kept"  # ends every warning about an erase that missed a concurrent write
 
 
 @dataclass(frozen=True)
@@ -201,7 +202,7 @@ def _merge_list(list_name, original_elements, files, warnings):
             chosen = max(remaining, key=lambda v: v["device"])
         if erasures:
             warnings.append(f"Erasure of {eid} in list {list_name} had not observed write "
-                            f"{chosen['d'] or chosen['device']!r}; the write was kept")
+                            f"{chosen['d'] or chosen['device']!r}; {KEPT_INK}")
         merged.append(copy.deepcopy(chosen["element"]))
     return merged
 

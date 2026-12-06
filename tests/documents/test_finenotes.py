@@ -224,6 +224,31 @@ class FineNotesTests(unittest.TestCase):
                 {"dev": "desk", "pages": [], "files": {"p1": {"rev": 1, "hash": digest}}})
         self.assertEqual(finenotes.read_notebook(self.vault, "Exercise")["pages"][0]["strokes"], [])
 
+    def test_kept_concurrent_ink_needs_an_explicit_choice(self):
+        def device(name, number, **page):
+            digest = sidecar(self.devices / f"p1.{name}.md", "page",
+                             {"dev": name, "page": "p1", "rev": 1, **page})
+            sidecar(self.devices / f"_meta.{name}.md", "meta",
+                    {"dev": name, "pages": [], "files": {"p1": {"rev": 1, "hash": digest}}})
+
+        self.devices.mkdir(parents=True)
+        stroke = {"id": "a.1", "size": 3, "tool": "pen", "pts": [500, 1400, 255], "color": "#111111"}
+        device("a", 2, vv={"a": 2}, strokes=[{**stroke, "d": "a.2"}])
+        device("b", 2, vv={"a": 1, "b": 2}, strokes=[{**stroke, "d": "b.2", "color": "#222222"}])
+        device("c", 1, vv={"a": 2, "c": 1}, tomb=[{"id": "a.1", "l": "strokes", "d": "a.2"}])
+        state = snapshot.status(self.vault, "Exercise")
+        self.assertEqual(state["conflict_files"], [])
+        self.assertEqual(len(state["kept_ink"]), 1)
+        with self.assertRaisesRegex(ValueError, "not a sync delay.*--accept-kept-ink"):
+            snapshot.take(self.vault, "Exercise", self.root / "refused", images=False)
+        self.assertFalse((self.root / "refused").exists())
+        sealed = snapshot.take(self.vault, "Exercise", self.root / "accepted", images=False, accept_kept_ink=True)
+        self.assertEqual(sealed["pages"][0]["strokes"], 1)
+        # The choice covers kept ink only: a real gap still refuses the snapshot.
+        (self.devices / "p1.b.md").unlink()
+        with self.assertRaisesRegex(ValueError, "Incomplete local notebook"):
+            snapshot.take(self.vault, "Exercise", self.root / "gap", images=False, accept_kept_ink=True)
+
     def test_partial_sync_and_missing_assets_block_snapshot(self):
         self.devices.mkdir(parents=True)
         sidecar(self.devices / "_meta.tablet.md", "meta",
