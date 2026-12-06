@@ -13,6 +13,10 @@ Read [teaching contracts](../../references/teaching-contracts.md) and [study not
 4. Give specific feedback on the first consequential error. Select the matching contract: motivate the idea, build from known foundations, explain or derive it, show a worked case and invite a question. Respect requested order and depth. For substantial new lessons use [prepare](../prepare/SKILL.md). If the learner requests external video instruction or a study playlist, use [video-playlist](../video-playlist/SKILL.md); keep exposure separate from assessment. Use a fresh problem after help and credit the actual scope tested.
 5. Close with free recall then one transfer item, one per turn. Arrange delayed retrieval using the profile's review information. Preserve the active or next question and useful correction in the same note. When returning after a lapse, check then repair the weak dimension. Report what the learner demonstrated and what remains open in ordinary language.
 
+## Goal-directed workspace
+
+When the learner names a goal, says “continue”, wants a worksheet or tablet exercise, or uses the Obsidian `Research and Learn/` workspace, follow the [workspace loop](../../references/workspace-loop.md): `python scripts/workspace.py next` chooses the next action from the goal's minimal prerequisite route, and `submit` commits evidence and replans. It uses the same profile as the commands below.
+
 ## Profile operations
 
 Start with `python scripts/profile.py find TERM` to discover existing capability names, goals and open scopes before adding anything. Omit TERM to list the profile when the learner says “continue” without naming a topic. Reuse the returned scope for resume and use the goal name exactly as returned for routing.

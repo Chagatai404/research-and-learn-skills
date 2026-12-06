@@ -1,30 +1,24 @@
-# Research and Learn
+# Research & Learn
 
-Study a course or an independent subject, investigate a research question, or learn how an agent produced a result. Codex, Claude Code and tool-capable local-model hosts use the same seventeen skill files. The assistant tutors in chat and in your Obsidian notes. A local learner profile makes the next question depend on your previous answers.
+Name a goal. Research & Learn works out the few things you need for it, checks what you already know, and gives you one useful next step at a time. It remembers your answers, searches your own course material and papers, and can grade work you write by hand on a tablet.
 
-## Start
+It runs inside **Claude Code** or **Codex**, uses **Obsidian** as its interface, and keeps your data on your computer. MIT licensed, with no account and no telemetry.
 
-- **Learn** — “Continue CENG487 from my last unanswered question. Give me one problem and let me answer in the lecture note.”
-- **Prepare** — “Prepare the next syllabus week. Connect the definitions, worked examples, derivation and practice to my course index.”
-- **Video playlist** — “Build a free video lecture checklist from my syllabus and notes, in prerequisite order. Verify the direct links and identify missing proofs.”
-- **Research** — “Investigate this question. Find the primary papers, verify the consequential claims and test the strongest alternative explanation.”
-- **Audit** — “Independently check whether this result supports this claim.”
-- **Defend** — “Walk me through the code that produced this figure, then have me reconstruct the argument.”
-- **Notes to LaTeX** — “Transcribe this page of my handwritten derivation faithfully.”
-- **ManimGX** — “Show how this projection changes as the basis rotates.”
+## What you can ask for
 
-Use the namespaced skill when older skills with the same names are installed. In Claude Code, for example, invoke `/research-and-learn:learn`. In Codex, select the plugin's Learn skill from the skill picker. For existing material, provide the vault path and course or research index on first use. Keep prompts and feedback in the current week or topic. A new chat can resume an unanswered question.
+| You want to | Say something like |
+|---|---|
+| Learn toward a goal | "I want to understand quantum phase estimation. Check what I know first." |
+| Continue | "Continue CENG487." |
+| Practise on paper or a tablet | "Make me a worksheet on separability." |
+| Find something in your own material | "Where do my notes derive the Cramér–Rao bound?" |
+| Follow videos | "Build a video playlist from my syllabus, in prerequisite order." |
+| Research a question | "Investigate this claim, and test the strongest alternative explanation." |
+| Check or defend a result | "Audit whether this figure supports this claim." |
 
-## Install from GitHub
+## Install
 
-Choose one installation method per host. The plugin and standalone skillset use the same teaching contracts and Python helpers. Use Python 3.12 or later for the learner profile and note editing. On Windows, macOS or Linux, use the Python command for that installation (often `python`, `python3` or `py -3`).
-
-**Codex**
-
-```shell
-codex plugin marketplace add Chagatai404/research-and-learn-skills
-codex plugin add research-and-learn@research-and-learn
-```
+You need Python 3.11 or later and either Claude Code or Codex.
 
 **Claude Code**
 
@@ -33,54 +27,82 @@ claude plugin marketplace add Chagatai404/research-and-learn-skills
 claude plugin install research-and-learn@research-and-learn
 ```
 
-Open a new chat after installation. To install a specific version offline, download `research-and-learn-plugin.zip` from [Releases](https://github.com/Chagatai404/research-and-learn-skills/releases), extract it into a permanent folder, and use that folder as the marketplace path. For the ZIP installation, the plugin identifier is `research-and-learn@research-and-learn-local`.
+**Codex**
 
-**Standalone skills** — Download `research-and-learn-skills.zip` from the same release. Extract all seventeen `research-and-learn-*` skill directories and their sibling `research-and-learn-support` together into the host's skills directory. Codex uses `~/.agents/skills` and Claude Code uses `~/.claude/skills`. The support directory supplies the common references and helper scripts. A host that supports Agent Skills can use the same layout if it permits local file reads and Python commands. Select the desired skill, such as `research-and-learn-learn`, in a fresh session.
-
-## Build from a clone or GitHub source ZIP
-
-From the extracted project directory, run the following commands for your chosen host. The build produces the local marketplace, both downloadable ZIPs, and `dist/SHA256SUMS`. Compare your archive hashes to the checksum file for the corresponding release. Private notes, learner data and migration backups stay outside the installable package.
-
-```powershell
-python scripts/build_plugin.py
-codex plugin marketplace add ./dist/marketplace
-codex plugin add research-and-learn@research-and-learn-local
-claude plugin marketplace add ./dist/marketplace
-claude plugin install research-and-learn@research-and-learn-local
+```shell
+codex plugin marketplace add Chagatai404/research-and-learn-skills
+codex plugin add research-and-learn@research-and-learn
 ```
 
-Start a new host session to discover installed skills. To inspect a build in Claude Code before installing it, use `claude --plugin-dir ./dist/marketplace/plugin`. To use Ollama through Codex, run `codex --oss --local-provider ollama -m MODEL_TAG` with an installed model that supports the host's tools. Select the same plugin skill. Local models need working file and command tools for persistence. Source verification also needs a host with research tools and access to the source. An outstanding research pass can continue on another host.
+Open a new chat afterwards. For an offline install or another agent that supports skills, download a ZIP from [Releases](https://github.com/Chagatai404/research-and-learn-skills/releases): `research-and-learn-plugin.zip` is a local plugin marketplace, and `research-and-learn-skills.zip` holds the skills to extract into the host's skills folder (keep `research-and-learn-support` next to them).
 
-## Video lecture playlists
+Optional tools add features, and everything else works without them:
 
-Invoke `/research-and-learn:video-playlist` in Claude Code or choose Video Playlist in Codex. It maps course objectives to verified free videos, orders prerequisites, distinguishes video coverage from reading gaps, and produces a Markdown checklist. Ask for the optional versioned JSON handoff when integrating with another learning engine. See the [playlist contract](references/video-playlist.md). Watching a lecture is exposure, not independent mastery. Hosts without browsing can produce a provisional route, not a verified playlist.
+| Tool | Adds |
+|---|---|
+| [Obsidian](https://obsidian.md) | Home page, goal lists, route maps |
+| [FineNotes](https://github.com/Joost-8/FineNotes) (Obsidian plugin, GPL, installed separately) | Handwriting on worksheets |
+| LuaLaTeX or Typst | Worksheet PDFs |
+| Poppler and Pillow | Reading PDFs, and page images for grading |
+| Pandoc | Indexing Word and PowerPoint files |
 
-## Additional portable capabilities
+## First steps
 
-- **concept-map** — Extract and reconcile source-grounded concepts, measurable capabilities and prerequisite dependencies; build or audit a learning graph without granting mastery.
-- **assess** — Design or grade independent learning assessments, diagnostic probes, derivations, implementation and transfer tasks; preserve assistance and provisional evidence.
-- **context-assembly** — Assemble bounded, permission-filtered, purpose-specific context from authorized source, graph, learning and research records; audit omissions and freshness.
-- **research-map** — Extract, reconcile and audit typed research graph proposals from papers, code, notebooks, runs, hypotheses, claims, tasks and decisions.
-- **experiment** — Design, review or execute a bounded, reproducible scientific experiment or interactive learning investigation under explicit authorization.
-- **knowledge-transfer** — Plan Relay-style evidence-based handoffs, task dependency coverage and counterfactual knowledge continuity; assess recipients without exposing private learning records.
-- **literature-review** — Perform transparent scoped literature discovery, evidence extraction, critical synthesis, contradiction and research-gap candidate mapping.
-- **resource-curation** — Discover and sequence verified educational resources across videos, textbooks, papers, exercises and simulations for course or research learning objectives.
-- **review-scheduler** — Plan adaptive retrieval, spaced review and independent transfer based on versioned observed learning evidence, recency and learner constraints.
+1. **Set up your vault** (optional, about five minutes): follow [docs/setup.md](docs/setup.md). It also covers pairing a tablet.
+2. **Tell the agent your goal.** It proposes the prerequisites, asks a few short questions, and starts from what you can already do.
+3. **Say "continue"** whenever you come back. Your place is saved, and it is the same in Claude Code and Codex.
 
-The existing experience-level skills compose these capabilities. For future learning/research application integration, see the [portable integration contract](references/integration/README.md), [registry](references/integration/manifest.json), input/output schemas and synthetic evaluation cases. No application runtime or graph store is required for standalone use. The optional envelope validator requires jsonschema; the plugin build itself does not. Never publish real learner or research state in evaluation fixtures.
+## How it decides what comes next
 
-## Local state and note editing
+- Each goal has a small graph of what it needs. When there are alternative routes, it picks the one with the lowest estimated time and keeps the others available.
+- Unknown is not the same as wrong, so it checks before it teaches.
+- Only work you do without help counts as evidence. Watching a video, or being right after a hint, does not.
+- An old success leads to a quick check, not a repeated lesson.
+- Every suggestion comes with its reason, and you can always choose something else.
 
-For the installed Qwen model on this machine, see the [local Ollama setup](docs/local-ollama.md). It uses the existing model files and the same Codex plugin.
+## Search your own material
 
-Run `python scripts/profile.py --help` for the supported profile operations. Use a disposable profile for demonstrations. A missing grade is unknown. A claim decision, reading history, or a research agent's successful experiment cannot establish a learner's mastery.
+Register the folders that hold your course files, papers and notes. They are indexed where they are, and nothing is copied or uploaded.
 
-For a note edit, save the proposed full text to a local draft, then run `python scripts/note_edit.py preview VAULT RELATIVE_NOTE DRAFT`. Inspect the diff, preserve unrelated edits, and apply the same draft with `apply`, `--expect` and `--draft-hash`. The helper backs up prior bytes outside the vault, checks the current digest and reads back the result. Use another preview to restore a backed-up version. The per-note lock coordinates plugin writers. Close competing active editors during bulk migrations.
+```shell
+python scripts/workspace.py kag sources add "C:/Courses/CENG487" --scope course --id ceng487
+python scripts/workspace.py kag ingest
+python scripts/workspace.py kag ask "order finding" --scope-id ceng487
+```
 
-The migration tooling and backup manifests are separate from the teaching plugin. Keep local migration records private. See the [vault migration and restore guide](migration/VAULT.md), the [legacy host restore guide](migration/legacy_hosts.md), and the [design and acceptance criteria](.plans/research-and-learning-spec.md).
+Answers point to the exact file and page. Running `ingest` again only processes what changed. Files such as `.env`, keys and databases are never read. Scanned and handwritten pages are transcribed by your agent in batches you start, and they stay marked as unverified until you check them. Details: [references/kag.md](references/kag.md).
 
-## Move to another computer
+## Your data
 
-A new installation starts a fresh learner profile. To continue your own work, transfer your Obsidian vault privately with attachments and relative folder structure intact. Make a consistent database snapshot with `python scripts/profile.py backup PATH_TO_NEW_BACKUP` on the first computer. On the destination run `python scripts/profile.py restore PATH_TO_BACKUP` before starting a lesson. Restore requires an unused destination. Use `--db PATH` before the subcommand to select a different profile and set `RESEARCH_LEARN_PROFILE` to that path in both hosts. Tell the tutor the location of the transferred vault. Also transfer any linked external research repositories and experiment artifacts you want to inspect. Absolute paths in old provenance records may refer to the original machine.
+Your learning record, private grading criteria, search index and backups are in `~/.research-and-learn/`, outside your vault. Read [docs/privacy.md](docs/privacy.md) for what reaches a model and when.
 
-The repository includes the scripts that migrated the original vault. Their mapping rules describe that specific collection. Installing the skills does not run a migration. A different vault can use the plugin immediately with its own course or project indexes. The original vault contents and restore snapshots require a separate private transfer.
+To move to another computer, copy your vault, then transfer the learning record:
+
+```shell
+python scripts/profile.py backup PATH_TO_BACKUP     # on the old computer
+python scripts/profile.py restore PATH_TO_BACKUP    # on the new one, before your first lesson
+```
+
+## Documentation
+
+- [Setup](docs/setup.md): Obsidian, FineNotes, tablet sync, undoing changes
+- [Compatibility](docs/compatibility.md): what has been tested, and what has not
+- [Privacy](docs/privacy.md)
+- [Vault structure](references/vault-structure.md): where each kind of note goes
+- [Architecture](docs/architecture.md), for contributors
+- [FineNotes format notes](docs/finenotes.md), for contributors
+- [Using a local Ollama model](docs/local-ollama.md)
+- [Integrating the skills into another application](references/integration/README.md)
+
+## Develop
+
+```shell
+python -m pip install "jsonschema>=4,<5"
+python -m unittest discover -s tests
+python scripts/build_plugin.py
+python scripts/verify_distribution.py 1.4.0
+```
+
+The build writes both ZIPs, a local marketplace and `SHA256SUMS` to `dist/`. `skills/` holds the agent instructions, `runtime/` the Python code (standard library only), and `references/` the guides the agents read.
+
+Research & Learn is an open-source project by [Ilimni](https://ilimni.io).

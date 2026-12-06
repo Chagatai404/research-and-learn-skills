@@ -17,6 +17,8 @@ Read [portable integration contract](../../references/integration/README.md) and
 4. Use deterministic checks or reproducible calculations where possible; open-ended model judgments remain provisional until reviewed by an authorized evaluator. Give criterion-level rationale and evidence, not an invented confidence or grade. Distinguish not assessed, incorrect, partial and correct.
 5. Offer focused feedback and a genuinely fresh task after help; do not reveal unreleased solutions. Record the evidence proposal and its limits; the host validates the event and decides the derived state. Route retention to review-scheduler and targeted teaching to learn.
 
+For handwritten worksheets and typed exercises in the goal workspace, follow the submission and proposal steps in the [workspace loop](../../references/workspace-loop.md). Assess only an explicitly submitted snapshot. Transcribe the page images faithfully and mark uncertain readings; the runtime validates and commits the proposal.
+
 ## Handoff and quality gate
 
 Use the current host's actual tools only. Include precise source locators, limitations, pending review and actual tool availability. No autonomous canonical graph mutation, mastery promotion, human approval or fabricated execution. The structured payload fields for this skill are `mode`, `assessment_id`, `learner_prompt`, `criterion_results`, `evidence_note`. See the [output schema](../../references/integration/output.schema.json). Use the [validator](../../scripts/validate_skill_result.py) if available; its success is structural, not a scientific/educational verdict.

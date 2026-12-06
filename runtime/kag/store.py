@@ -1,0 +1,504 @@
+"""SQLite source registry, incremental ingestion, and passage retrieval."""
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import time
+import unicodedata
+import zlib
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from runtime.contracts import STATE_DIR_NAME
+
+from . import extract, paths, transcribe
+
+DEFAULT_DB = Path.home() / STATE_DIR_NAME / "kag.sqlite3"
+SCOPES = ("course", "project", "knowledge")
+SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS source (
+        id INTEGER PRIMARY KEY, root TEXT NOT NULL UNIQUE,
+        scope_kind TEXT NOT NULL CHECK (scope_kind IN ('course', 'project', 'knowledge')),
+        scope_id TEXT NOT NULL, include TEXT NOT NULL, exclude TEXT NOT NULL, added TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS document (
+        id INTEGER PRIMARY KEY, source INTEGER NOT NULL REFERENCES source(id) ON DELETE CASCADE,
+        relpath TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT, mtime INTEGER, size INTEGER,
+        pages INTEGER NOT NULL, status TEXT NOT NULL
+            CHECK (status IN ('ok', 'unsupported', 'needs_transcription', 'error')),
+        extractor TEXT NOT NULL, error TEXT, indexed TEXT NOT NULL, UNIQUE (source, relpath)
+    )""",
+    "CREATE INDEX IF NOT EXISTS document_hash ON document(sha256, extractor)",
+    """CREATE TABLE IF NOT EXISTS page (
+        document INTEGER NOT NULL REFERENCES document(id) ON DELETE CASCADE,
+        page INTEGER NOT NULL, chars INTEGER NOT NULL, needs_transcription INTEGER NOT NULL,
+        PRIMARY KEY (document, page)
+    )""",
+)
+FTS = """CREATE VIRTUAL TABLE chunk USING fts5(
+    text, document UNINDEXED, page UNINDEXED, locator UNINDEXED,
+    tokenize='unicode61 remove_diacritics 2'
+)"""
+FALLBACK = """CREATE TABLE chunk (
+    text TEXT NOT NULL, document INTEGER NOT NULL, page INTEGER NOT NULL, locator TEXT NOT NULL
+)"""
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _table_sql(db, name):
+    row = db.execute("SELECT sql FROM sqlite_master WHERE name = ?", (name,)).fetchone()
+    return row[0] if row else ""
+
+
+def _fts_enabled(db):
+    return "USING fts5" in _table_sql(db, "chunk")
+
+
+def _initialize(db):
+    for statement in SCHEMA:
+        db.execute(statement)
+    if not _table_sql(db, "chunk"):
+        try:
+            db.execute(FTS)
+        except sqlite3.OperationalError as exc:
+            if "no such module: fts5" not in str(exc).lower():
+                raise
+            db.execute(FALLBACK)
+            db.execute("CREATE INDEX chunk_document ON chunk(document)")
+    transcribe.initialize(db)
+
+
+def _source_roots(db):
+    if _table_sql(db, "source"):
+        return [paths.normalize(row["root"]) for row in db.execute("SELECT root FROM source")]
+    return []
+
+
+def _open_readonly(path):
+    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30)
+
+
+@contextmanager
+def connect(path, *, write=False, new_root=None):
+    path = paths.normalize(path)
+    candidate_roots = [new_root] if new_root is not None else []
+    paths.validate_db(path, candidate_roots)
+    exists = path.exists()
+    if write and exists:
+        # Reject relocated indexes before opening them for writing.
+        with closing(_open_readonly(path)) as inspection:
+            inspection.row_factory = sqlite3.Row
+            paths.validate_db(path, _source_roots(inspection))
+    if write:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(path, timeout=30)
+    else:
+        connection = _open_readonly(path) if exists else sqlite3.connect(":memory:")
+    with closing(connection) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        if write:
+            db.execute("BEGIN IMMEDIATE")
+        else:
+            db.execute("BEGIN")
+        paths.validate_db(path, _source_roots(db) + candidate_roots)
+        if write or not exists:
+            _initialize(db)
+        yield db
+
+
+def _source_dict(row):
+    return {**dict(row), "include": json.loads(row["include"]), "exclude": json.loads(row["exclude"])}
+
+
+def _sources(db):
+    return [_source_dict(row) for row in db.execute("SELECT * FROM source ORDER BY id")]
+
+
+def _select_source(db, selector):
+    roots = _sources(db)
+    selected_path = paths.normalize(selector)
+    for source in roots:
+        if Path(source["root"]) == selected_path or str(source["id"]) == selector:
+            return source
+    scoped = [source for source in roots if source["scope_id"] == selector]
+    if len(scoped) == 1:
+        return scoped[0]
+    if scoped:
+        raise ValueError(f"Multiple sources use scope ID {selector!r}. Choose a source ID or path.")
+    raise ValueError(f"Unknown KAG source: {selector}")
+
+
+def add_source(path, root, scope_kind, scope_id, include=(), exclude=()):
+    root = paths.normalize(root)
+    paths.validate_root(root)
+    scope_id = scope_id.strip()
+    if scope_kind not in SCOPES or not scope_id:
+        raise ValueError("Choose a valid scope and a nonempty scope ID")
+    with connect(path, write=True, new_root=root) as db:
+        if any(Path(source["root"]) == root for source in _sources(db)):
+            raise ValueError(f"Source is already registered: {root}")
+        cursor = db.execute(
+            "INSERT INTO source(root, scope_kind, scope_id, include, exclude, added) VALUES (?, ?, ?, ?, ?, ?)",
+            (str(root), scope_kind, scope_id, json.dumps(paths.normalize_globs(include)),
+             json.dumps(paths.normalize_globs(exclude)), _now()),
+        )
+        return _source_dict(db.execute("SELECT * FROM source WHERE id = ?", (cursor.lastrowid,)).fetchone())
+
+
+def list_sources(path):
+    with connect(path) as db:
+        return {"sources": _sources(db)}
+
+
+def remove_source(path, selector):
+    with connect(path, write=True) as db:
+        source = _select_source(db, selector)
+        db.execute("DELETE FROM chunk WHERE document IN (SELECT id FROM document WHERE source = ?)",
+                   (source["id"],))
+        db.execute("DELETE FROM source WHERE id = ?", (source["id"],))
+        return {"removed": source}
+
+
+def _record_status(counts, status):
+    key = "errors" if status == "error" else status
+    if key in counts:
+        counts[key] += 1
+
+
+def _fingerprint(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def _open_regular(path, info):
+    if path.resolve() != path:
+        raise OSError("Source path changed before it could be read")
+
+    def opener(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    stream = open(path, "rb", opener=opener)
+    try:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or _fingerprint(opened) != _fingerprint(info):
+            raise OSError("Source file changed before it could be read")
+    except OSError:
+        stream.close()
+        raise
+    return stream
+
+
+def _cached(db, digest, format_name, extractor):
+    if format_name == "pdf":
+        return db.execute(
+            """SELECT * FROM document WHERE sha256 = ? AND kind = 'pdf' AND extractor = ?
+               AND status IN ('ok', 'needs_transcription') LIMIT 1""",
+            (digest, extractor),
+        ).fetchone()
+    return db.execute(
+        """SELECT * FROM document WHERE sha256 = ? AND
+           (kind = ? OR extractor = ?) AND status IN ('ok', 'needs_transcription') LIMIT 1""",
+        (digest, format_name, format_name),
+    ).fetchone()
+
+
+def _locator(relpath, kind, page):
+    return f"{relpath}#page={page}" if kind in {"pdf", "finenotes"} else relpath
+
+
+def _store_result(db, source_id, relpath, suffix, digest, info, result, cached, old):
+    status = cached["status"] if cached else result.status
+    extractor = cached["extractor"] if cached else result.extractor
+    reason = cached["error"] if cached else result.error
+    pages = cached["pages"] if cached else len(result.pages)
+    document = db.execute(
+        """INSERT INTO document(source, relpath, kind, sha256, mtime, size, pages,
+                                status, extractor, error, indexed)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(source, relpath) DO UPDATE SET
+               kind=excluded.kind, sha256=excluded.sha256, mtime=excluded.mtime, size=excluded.size,
+               pages=excluded.pages, status=excluded.status, extractor=excluded.extractor,
+               error=excluded.error, indexed=excluded.indexed
+           RETURNING id""",
+        (source_id, relpath, suffix, digest, info.st_mtime_ns if info else None,
+         info.st_size if info else None, pages, status, extractor, reason, _now()),
+    ).fetchone()[0]
+    if old:
+        db.execute("DELETE FROM chunk WHERE document = ?", (document,))
+        db.execute("DELETE FROM transcript_chunk WHERE document = ?", (document,))
+        db.execute("DELETE FROM page WHERE document = ?", (document,))
+    if cached:
+        db.execute(
+            """INSERT INTO page(document, page, chars, needs_transcription)
+               SELECT ?, p.page, p.chars, coalesce(t.page IS NOT NULL OR p.needs_transcription, 0)
+               FROM page p LEFT JOIN transcribe_page t ON p.document = t.document AND p.page = t.page
+               WHERE p.document = ?""",
+            (document, cached["id"]),
+        )
+        db.execute(
+            """INSERT INTO chunk(text, document, page, locator)
+               SELECT chunk.text, ?, chunk.page, CASE WHEN ? = 'pdf'
+                   THEN ? || '#page=' || chunk.page ELSE ? END
+               FROM chunk LEFT JOIN transcript_chunk t ON t.chunk_id = chunk.rowid
+               WHERE chunk.document = ? AND t.chunk_id IS NULL""",
+            (document, suffix, relpath, relpath, cached["id"]),
+        )
+    else:
+        for number, text in enumerate(result.pages, start=1):
+            db.execute("INSERT INTO page VALUES (?, ?, ?, ?)",
+                       (document, number, len(text), int(number in result.pending_pages)))
+            if number in result.suppressed_pages:
+                continue
+            locator = _locator(relpath, suffix, number)
+            db.executemany("INSERT INTO chunk(text, document, page, locator) VALUES (?, ?, ?, ?)",
+                           ((chunk, document, number, locator) for chunk in extract.chunks(text)))
+    if suffix == "pdf" and status in {"ok", "needs_transcription"}:
+        transcribe.link_pdf(db, document, relpath, digest)
+    return document
+
+
+def _is_sidecar(file, root):
+    for parent in file.parents:
+        if parent == root:
+            return False
+        if parent.name.casefold() == "pages":
+            return any(path.name.casefold().endswith(".notebook.md") for path in parent.parent.iterdir())
+    return False
+
+
+def _index_notebook(db, source_id, root, file, relpath, old, counts, dry_run):
+    info = digest = None
+    keyed = []
+    try:
+        info = file.lstat()
+        if paths.is_link(info) or not stat.S_ISREG(info.st_mode):
+            return False
+        pages = transcribe.notebook_pages(root, file)
+        keys = [key for key, *_ in pages]
+        digest = hashlib.sha256(json.dumps(keys).encode("ascii")).hexdigest()
+        if old and old["sha256"] == digest and old["kind"] == "finenotes":
+            counts["unchanged"] += 1
+            _record_status(counts, old["status"])
+            if not dry_run:
+                db.execute("UPDATE document SET mtime = ?, size = ? WHERE id = ?",
+                           (info.st_mtime_ns, info.st_size, old["id"]))
+            return True
+        keyed = [(number, key) for number, key in enumerate(keys, 1) if key]
+        has_cache = _table_sql(db, "transcript_current")
+        pending = any(not has_cache or not transcribe._current(db, key) for _, key in keyed)
+        status = "needs_transcription" if pending else "ok"
+        result = extract.Extraction(status, "finenotes", ("",) * len(pages))
+    except FileNotFoundError as exc:
+        if info is None:
+            return False
+        result = extract.Extraction("error", "finenotes", error=str(exc))
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, zlib.error) as exc:
+        result = extract.Extraction("error", "finenotes", error=str(exc))
+    counts["changed" if old else "new"] += 1
+    status = result.status
+    if not dry_run:
+        counts["extractions"] += 1
+        document = _store_result(db, source_id, relpath, "finenotes", digest, info, result, None, old)
+        if keyed:
+            db.executemany("UPDATE page SET needs_transcription = 1 WHERE document = ? AND page = ?",
+                           ((document, number) for number, _ in keyed))
+            transcribe.link_pages(db, document, relpath, keyed)
+            status = db.execute("SELECT status FROM document WHERE id = ?", (document,)).fetchone()[0]
+    _record_status(counts, status)
+    return True
+
+
+def _index_file(db, source_id, file, relpath, suffix, old, tools, counts, dry_run, scratch, pdf_mode):
+    info = digest = cached = result = None
+    format_name = extract.FORMATS[suffix]
+    extractor = extract.pdf_extractor(tools, pdf_mode) if suffix == "pdf" else None
+    same_extractor = old and (extractor is None or old["extractor"] == extractor)
+    try:
+        info = file.lstat()
+        if paths.is_link(info) or not stat.S_ISREG(info.st_mode):
+            return False
+        if same_extractor and old["mtime"] == info.st_mtime_ns and old["size"] == info.st_size:
+            counts["unchanged"] += 1
+            _record_status(counts, old["status"])
+            return True
+        with _open_regular(file, info) as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            same = same_extractor and old["sha256"] == digest
+            if not same:
+                cached = _cached(db, digest, format_name, extractor)
+                if not cached:
+                    result = extract.unavailable(format_name, tools)
+                    if not result and not dry_run:
+                        stream.seek(0)
+                        counts["extractions"] += 1
+                        result = extract.extract(format_name, stream, tools, scratch, pdf_mode=pdf_mode)
+            if _fingerprint(os.fstat(stream.fileno())) != _fingerprint(info):
+                raise OSError("Source file changed while it was being indexed")
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        digest = cached = None
+        result = extract.Extraction("error", format_name, error=str(exc))
+        same = False
+    if same:
+        counts["unchanged"] += 1
+        _record_status(counts, old["status"])
+        if not dry_run:
+            db.execute("UPDATE document SET mtime = ? WHERE id = ?", (info.st_mtime_ns, old["id"]))
+    else:
+        counts["changed" if old else "new"] += 1
+        status = cached["status"] if cached else result.status if result else "ok"
+        if not dry_run:
+            document = _store_result(db, source_id, relpath, suffix, digest, info, result, cached, old)
+            status = db.execute("SELECT status FROM document WHERE id = ?", (document,)).fetchone()[0]
+        _record_status(counts, status)
+    return True
+
+
+def _matches_pdf_rule(file, relpath, pattern):
+    if paths.matches(relpath, [pattern]) or paths.matches(file.as_posix(), [pattern]):
+        return True
+    if not any(char in pattern for char in "*?["):
+        try:
+            return file == paths.normalize(pattern)
+        except (OSError, RuntimeError, ValueError):
+            return False
+    return False
+
+
+def ingest(path, source=None, dry_run=False, *, pdf_override=None):
+    started = time.perf_counter()
+    path = paths.normalize(path)
+    counts = dict.fromkeys(("new", "changed", "unchanged", "removed", "unsupported",
+                            "needs_transcription", "errors", "extractions"), 0)
+    tools = extract.detect_tools()
+    removed = []
+    with connect(path, write=not dry_run) as db:
+        if pdf_override:
+            db.execute("INSERT OR REPLACE INTO transcribe_override(pattern, mode) VALUES (?, ?)", pdf_override)
+        rules = db.execute("SELECT pattern, mode FROM transcribe_override ORDER BY id DESC").fetchall() \
+            if _table_sql(db, "transcribe_override") else []
+        for entry in [_select_source(db, source)] if source is not None else _sources(db):
+            root = Path(entry["root"])
+            source_id = entry["id"]
+            old = {row["relpath"]: row for row in db.execute(
+                "SELECT * FROM document WHERE source = ?", (source_id,))}
+            if pdf_override:
+                old = {relpath: row for relpath, row in old.items() if row["kind"] == "pdf"
+                       and _matches_pdf_rule(root / relpath, relpath, pdf_override[0])}
+            inaccessible = []
+
+            def on_error(path, _reason):
+                counts["errors"] += 1
+                inaccessible.append(path)
+
+            for file, relpath, suffix in paths.walk(root, entry["include"], entry["exclude"],
+                                                   extract.FORMATS, on_error):
+                if pdf_override and (suffix != "pdf" or not _matches_pdf_rule(file, relpath, pdf_override[0])):
+                    continue
+                try:
+                    if _is_sidecar(file, root):
+                        continue
+                except OSError as exc:
+                    on_error(file, exc)
+                    continue
+                if file.name.casefold().endswith(".notebook.md"):
+                    retained = _index_notebook(db, source_id, root, file, relpath, old.get(relpath), counts, dry_run)
+                else:
+                    pdf_mode = next((rule["mode"] for rule in rules
+                                     if _matches_pdf_rule(file, relpath, rule["pattern"])), "auto") \
+                        if suffix == "pdf" else "auto"
+                    retained = _index_file(db, source_id, file, relpath, suffix, old.get(relpath),
+                                           tools, counts, dry_run, path.parent, pdf_mode)
+                if retained:
+                    old.pop(relpath, None)
+            removed.extend((row["id"],) for relpath, row in old.items()
+                           if not any((root / relpath).is_relative_to(folder) for folder in inaccessible))
+        if not dry_run:
+            db.executemany("DELETE FROM chunk WHERE document = ?", removed)
+            db.executemany("DELETE FROM document WHERE id = ?", removed)
+    return {**counts, "removed": len(removed), "dry_run": dry_run,
+            "seconds": round(time.perf_counter() - started, 6)}
+
+
+def _fold(text):
+    return "".join(char for char in unicodedata.normalize("NFD", text.casefold())
+                   if unicodedata.category(char) != "Mn")
+
+
+def _excerpt(text, term):
+    position = _fold(text).find(term)
+    start = max(0, position - 80)
+    end = start + 240
+    return ("…" if start else "") + text[start:end].strip() + ("…" if end < len(text) else "")
+
+
+def ask(path, query, scope_id=None, limit=8):
+    if limit < 1:
+        raise ValueError("Passage limit must be positive")
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", query))
+    if not words:
+        return {"passages": []}
+    with connect(path) as db:
+        fts = _fts_enabled(db)
+        if _table_sql(db, "transcript_chunk"):
+            transcription = """CASE WHEN t.verified = 1 THEN 'verified'
+                                WHEN t.id IS NOT NULL THEN 'machine, unverified' ELSE 'text-layer' END"""
+            confidence = "t.confidence"
+            joins = "LEFT JOIN transcript_chunk tc ON tc.chunk_id = chunk.rowid LEFT JOIN transcript t ON t.id = tc.transcript"
+        else:
+            transcription, confidence, joins = "'text-layer'", "NULL", ""
+        if fts:
+            snippet = "snippet(chunk, 0, '', '', ' … ', 32)"
+            rank = "bm25(chunk)"
+            predicate = "chunk MATCH ?"
+            params = [" AND ".join(f'"{word}"' for word in words)]
+        else:
+            db.create_function("fold", 1, _fold)
+            snippet, rank = "chunk.text", "0.0"
+            predicate = " AND ".join("fold(chunk.text) LIKE ?" for _ in words)
+            params = [f"%{_fold(word)}%" for word in words]
+        if scope_id is not None:
+            predicate += " AND s.scope_id = ?"
+            params.append(scope_id)
+        rows = db.execute(
+            f"""SELECT {snippet} AS snippet, locator, s.root, s.scope_kind, s.scope_id, {rank} AS rank,
+                       {transcription} AS transcription, {confidence} AS confidence
+                FROM chunk JOIN document d ON d.id = chunk.document JOIN source s ON s.id = d.source
+                {joins}
+                WHERE {predicate}
+                ORDER BY rank, s.id, d.relpath, chunk.page, chunk.rowid LIMIT ?""",
+            (*params, limit),
+        )
+        return {"passages": [
+            {"text": row["snippet"] if fts else _excerpt(row["snippet"], _fold(words[0])),
+             "locator": row["locator"], "source": row["root"],
+             "scope": {"kind": row["scope_kind"], "id": row["scope_id"]},
+             "rank": row["rank"], "transcription": row["transcription"], "confidence": row["confidence"]}
+            for row in rows
+        ]}
+
+
+def status(path):
+    with connect(path) as db:
+        counts = dict.fromkeys(("ok", "unsupported", "needs_transcription", "error"), 0)
+        counts.update(db.execute("SELECT status, count(*) FROM document GROUP BY status").fetchall())
+        return {
+            "database": str(paths.normalize(path)),
+            "search": "fts5" if _fts_enabled(db) else "like",
+            "sources": len(_sources(db)),
+            "documents": counts,
+            "pages": db.execute("SELECT count(*) FROM page").fetchone()[0],
+            "pages_needing_transcription": db.execute(
+                "SELECT count(*) FROM page WHERE needs_transcription = 1"
+            ).fetchone()[0],
+            "chunks": db.execute("SELECT count(*) FROM chunk").fetchone()[0],
+            "tools": extract.detect_tools(),
+        }

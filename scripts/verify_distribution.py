@@ -12,6 +12,17 @@ SKILLS_ZIP = "research-and-learn-skills.zip"
 SUPPORT = "research-and-learn-support"
 
 
+TEXT_SUFFIXES = {".md", ".py", ".json", ".txt", ".typ", ".tex", ".toml", ".yml", ".yaml", ".base",
+                 ".canvas", ".css", ".csv", ".schema"}
+FORBIDDEN = (".sqlite", ".sqlite3", "-wal", "-shm", ".rubric.json", ".env")
+
+
+def normalized(path):
+    """Mirror build_plugin.payload_bytes: only known text files have CRLF normalised."""
+    content = path.read_bytes()
+    return content.replace(b"\r\n", b"\n") if path.suffix.lower() in TEXT_SUFFIXES else content
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -34,6 +45,8 @@ def verify_checksums(dist):
 
 def verify_archive(bundle, expected):
     names = bundle.namelist()
+    leaked = [n for n in names if n.lower().endswith(FORBIDDEN) or "__pycache__" in n]
+    require(not leaked, f"Private or generated files in {bundle.filename}: {leaked}")
     require(len(names) == len(set(names)), f"Duplicate entries in {bundle.filename}")
     require(set(names) == expected, f"Unexpected archive inventory in {bundle.filename}: {set(names) ^ expected}")
     invalid = bundle.testzip()
@@ -55,7 +68,7 @@ def verify(dist, source, version):
     with zipfile.ZipFile(dist / PLUGIN_ZIP) as bundle:
         verify_archive(bundle, native_files.keys())
         for name, path in native_files.items():
-            require(bundle.read(name) == path.read_bytes().replace(b"\r\n", b"\n"), f"File differs: {name}")
+            require(bundle.read(name) == normalized(path), f"File differs: {name}")
         for manifest in (".codex-plugin/plugin.json", ".claude-plugin/plugin.json"):
             version_in_archive = json.loads(bundle.read(f"plugin/{manifest}"))["version"]
             require(version_in_archive == version, f"{manifest} version {version_in_archive} differs from {version}")
@@ -72,7 +85,7 @@ def verify(dist, source, version):
     with zipfile.ZipFile(dist / SKILLS_ZIP) as bundle:
         verify_archive(bundle, support_files.keys() | entries.keys())
         for name, path in support_files.items():
-            content = path.read_bytes().replace(b"\r\n", b"\n")
+            content = normalized(path)
             if path.suffix == ".md":
                 content = content.replace(b"SKILL.md)", b"GUIDE.md)")
             require(bundle.read(name) == content, f"Standalone support file differs: {name}")

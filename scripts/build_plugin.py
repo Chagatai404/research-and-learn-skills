@@ -19,6 +19,18 @@ def write_json(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+TEXT_SUFFIXES = {".md", ".py", ".json", ".txt", ".typ", ".tex", ".toml", ".yml", ".yaml", ".base",
+                 ".canvas", ".css", ".csv", ".schema"}
+PAYLOAD = ("skills", "references", "local", "runtime", "templates")
+IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
+
+
+def payload_bytes(path):
+    """Normalise line endings of known text files only; binary assets ship byte-for-byte."""
+    content = path.read_bytes()
+    return content.replace(b"\r\n", b"\n") if path.suffix.lower() in TEXT_SUFFIXES else content
+
+
 def archive(folder, output):
     """Use stable paths, permissions, line endings and timestamps on every OS."""
     with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as tmp:
@@ -30,7 +42,7 @@ def archive(folder, output):
                     entry = zipfile.ZipInfo(source.relative_to(folder).as_posix())
                     entry.create_system = 3
                     entry.external_attr = 0o100644 << 16
-                    bundle.writestr(entry, source.read_bytes().replace(b"\r\n", b"\n"))
+                    bundle.writestr(entry, payload_bytes(source))
         os.replace(staged, output)
     finally:
         staged.unlink(missing_ok=True)
@@ -38,7 +50,7 @@ def archive(folder, output):
 
 def standalone(plugin, dest):
     support = dest / "research-and-learn-support"
-    for directory in ("skills", "references", "scripts", "local", "docs"):
+    for directory in ("skills", "references", "scripts", "local", "docs", "runtime", "templates"):
         shutil.copytree(plugin / directory, support / directory)
     shutil.copy2(plugin / "LICENSE", support / "LICENSE")
     for path in list(support.rglob("*.md")):
@@ -68,13 +80,12 @@ def build():
         available = {p.parent.name for p in (ROOT / "skills").glob("*/SKILL.md")}
         if available != SKILLS:
             raise ValueError(f"Skill inventory differs: {available ^ SKILLS}")
-        for folder in ("skills", "references", "local"):
-            shutil.copytree(ROOT / folder, plugin / folder, ignore=shutil.ignore_patterns("__pycache__"))
-        (plugin / "docs").mkdir()
-        shutil.copy2(ROOT / "docs" / "local-ollama.md", plugin / "docs/local-ollama.md")
+        for folder in PAYLOAD:
+            shutil.copytree(ROOT / folder, plugin / folder, ignore=IGNORED)
+        shutil.copytree(ROOT / "docs", plugin / "docs", ignore=IGNORED)
         helpers = plugin / "scripts"
         helpers.mkdir()
-        for helper in ("profile.py", "profile_import.py", "note_edit.py", "validate_skill_result.py"):
+        for helper in ("profile.py", "profile_import.py", "note_edit.py", "validate_skill_result.py", "workspace.py"):
             shutil.copy2(ROOT / "scripts" / helper, helpers)
         shutil.copy2(ROOT / "LICENSE", plugin / "LICENSE")
         for host in (".codex-plugin", ".claude-plugin"):

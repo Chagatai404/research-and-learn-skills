@@ -15,6 +15,8 @@ Use the project repository for executable work and raw results. Use [study notes
 6. Use [audit](../audit/SKILL.md) for fresh review and adjudicate the adversary's strongest objection. Keep claims provisional if independence, access or reproduction is outstanding. Record proposed implications and residual uncertainty. The researcher chooses whether to accept, narrow, defer or reject the claim.
 7. Teach back how the actual artifact was produced using [defend](../defend/SKILL.md). Keep a question open for follow-up if the learner wants practice. Link decisions, new questions and unresolved limitations from the research index.
 
+Use [Research goals](../../references/workspace-loop.md#research-goals) to route required tasks in the shared workspace. Record the researcher's authorization before running a task and their decision with an evidence locator after review.
+
 ## Portable capability handoff
 
 For a structured integration request, use the [portable contract](../../references/integration/README.md) and registered schemas. The host owns all canonical records; return proposals rather than claiming authority. For targeted work, delegate to [literature-review](../literature-review/SKILL.md), [research-map](../research-map/SKILL.md), [experiment](../experiment/SKILL.md), [audit](../audit/SKILL.md), [defend](../defend/SKILL.md) as appropriate; preserve the existing workflow, approvals and learner state. Existing standalone usage is unchanged.

@@ -1,0 +1,64 @@
+filters:
+  and:
+    - file.ext == "md"
+    - file.inFolder("Research and Learn")
+    - note.rl_managed == true
+    - '!file.path.endsWith(".rl-conflict.md")'
+    - '["session"].contains(note.rl_kind)'
+views:
+  - type: table
+    name: Active sessions
+    filters: '["planned","presented","draft"].contains(note.rl_state)'
+    order:
+      - file.name
+      - rl_updated
+      - rl_state
+      - rl_goal
+      - file.links
+    sort:
+      - property: rl_updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+  - type: table
+    name: Submitted
+    filters: '["submitted","assessment_proposed","needs_clarification"].contains(note.rl_state)'
+    order:
+      - file.name
+      - rl_updated
+      - rl_state
+      - rl_goal
+      - file.links
+    sort:
+      - property: rl_updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+  - type: table
+    name: Assessed
+    filters: '["committed","projected"].contains(note.rl_state)'
+    order:
+      - file.name
+      - rl_updated
+      - rl_state
+      - rl_goal
+      - file.links
+    sort:
+      - property: rl_updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+  - type: table
+    name: Archived
+    filters: '["closed","archived"].contains(note.rl_state)'
+    order:
+      - file.name
+      - rl_updated
+      - rl_state
+      - rl_goal
+      - file.links
+    sort:
+      - property: rl_updated
+        direction: DESC
+      - property: file.name
+        direction: ASC

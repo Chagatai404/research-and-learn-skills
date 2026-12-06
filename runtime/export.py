@@ -1,0 +1,352 @@
+"""Local, versioned learner profile interchange."""
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import tempfile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+import zlib
+
+from runtime import contracts as C
+from runtime.knowledge import store
+from runtime.workspace.vault import DEVICES, UNSAFE, checked, within
+
+
+FORMAT = 'research-and-learn-profile'
+VERSION = 1
+SCHEMAS = {'legacy': C.LEGACY_PROFILE_VERSION, 'workspace': C.WORKSPACE_SCHEMA, 'scoped_groups': 1}
+MAX_MEMBERS = 4096
+MAX_MEMBER_BYTES = 32 << 20
+MAX_BYTES = 256 << 20
+# Parents precede their dependent rows. Event identity is portable; its delivery cursor is local.
+TABLES = ('capability', 'alias', 'prerequisite', 'goal', 'rl_node', 'rl_alias', 'rl_group',
+          'rl_group_member', 'rl_goal', 'rl_goal_target', 'prompt', 'grade', 'rl_session',
+          'rl_event', 'rl_assessment', 'rl_task_decision', 'rl_proposal')
+DATA_FILES = {f'{table}.json' for table in TABLES}
+RUBRICS = 'private/rubrics.json'
+SNAPSHOT_PREFIX = re.compile(r'private/snapshots/([0-9a-f]{64})/(.+)')
+
+
+def _json_bytes(data):
+    return C.canonical_json(data).encode('utf-8')
+
+
+def _digest(data):
+    return sha256(data).hexdigest()
+
+
+def _session_key(session_id):
+    return _digest(session_id.encode('utf-8'))
+
+
+def _portable_artifacts(text):
+    artifacts = json.loads(text)
+    for key in ('snapshot', 'images', 'vault'):
+        artifacts.pop(key, None)
+    return C.canonical_json(artifacts)
+
+
+def _outside_vault(db, destination):
+    resolved = destination.resolve()
+    roots = [Path(row[0]).resolve() for row in db.execute(
+        "SELECT substr(key,12) FROM rl_meta WHERE key GLOB 'projection:*' UNION "
+        "SELECT json_extract(artifacts,'$.vault') FROM rl_session WHERE json_type(artifacts,'$.vault')='text'")]
+    if (any(resolved.is_relative_to(root) for root in roots)
+            or any((parent / '.obsidian').exists() for parent in resolved.parents)):
+        raise ValueError('profile exports and private import files must be outside the vault')
+
+
+def _snapshot_hashes(manifest):
+    hashes = {'vault/' + item['file']: item['sha256'] for key in ('files', 'assets') for item in manifest[key]}
+    hashes.update((page['render'], page['render_sha256']) for page in manifest['pages'])
+    hashes.update((image['file'], image['sha256']) for image in manifest['images'])
+    return hashes
+
+
+def export_bundle(db, destination, include_private=False):
+    _outside_vault(db, destination)
+    hashes = {}
+    total = 0
+
+    def write(archive, name, data):
+        nonlocal total
+        total += len(data)
+        if len(hashes) >= MAX_MEMBERS - 1 or len(data) > MAX_MEMBER_BYTES or total > MAX_BYTES:
+            raise ValueError('profile bundle exceeds size or member limits')
+        archive.writestr(name, data)
+        hashes[name] = _digest(data)
+
+    # Exclusive creation protects existing files, including when two exports race.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+    fd = os.open(destination, flags, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as handle, ZipFile(handle, 'w', compression=ZIP_DEFLATED) as archive:
+            rubrics = {}
+            for table in TABLES:
+                rows = []
+                order = 'seq' if table == 'rl_event' else 'rowid'
+                for row in db.execute(f'SELECT * FROM {table} ORDER BY {order}'):
+                    record = dict(row)
+                    if table == 'rl_event':
+                        del record['seq']
+                    elif table == 'prompt':
+                        rubric = record.pop('rubric')
+                        if include_private and rubric:
+                            rubrics[record['id']] = rubric
+                    elif table == 'rl_session':
+                        text = record['artifacts']
+                        record['artifacts'] = _portable_artifacts(text)
+                        if include_private:
+                            _export_snapshot(archive, write, record['id'], json.loads(text))
+                    rows.append(record)
+                write(archive, f'{table}.json', _json_bytes(rows))
+            if include_private:
+                write(archive, RUBRICS, _json_bytes(rubrics))
+            manifest = {'format': FORMAT, 'version': VERSION, 'created': store.now(), 'schemas': SCHEMAS,
+                        'include_private': include_private, 'graph_revision': store.graph_revision(db),
+                        'members': hashes}
+            manifest_data = _json_bytes(manifest)
+            if len(manifest_data) > MAX_MEMBER_BYTES or total + len(manifest_data) > MAX_BYTES:
+                raise ValueError('profile bundle exceeds size limit')
+            archive.writestr('manifest.json', manifest_data)
+        if destination.stat().st_size > MAX_BYTES:
+            raise ValueError('profile bundle exceeds size limit')
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    return {'status': 'exported', 'destination': str(destination), 'members': len(hashes),
+            'include_private': include_private}
+
+
+def _export_snapshot(archive, write, session_id, artifacts):
+    if not artifacts.get('snapshot'):
+        return
+    from runtime.session import verify_registered_snapshot
+    manifest = verify_registered_snapshot(artifacts)
+    root = Path(artifacts['snapshot'])
+    hashes = _snapshot_hashes(manifest)
+    write(archive, f'private/snapshots/{_session_key(session_id)}/manifest.json', _json_bytes(manifest))
+    for name, expected in sorted(hashes.items()):
+        with within(root, name).open('rb') as stream:
+            data = stream.read(MAX_MEMBER_BYTES + 1)
+        if _digest(data) != expected:
+            raise ValueError(f'snapshot changed during export: {name}')
+        write(archive, f'private/snapshots/{_session_key(session_id)}/{name}', data)
+
+
+def read_bundle(source):
+    """Check layout, bounds and hashes before opening the destination profile."""
+    if source.stat().st_size > MAX_BYTES:
+        raise ValueError('profile bundle exceeds size limit')
+    try:
+        with ZipFile(source) as archive:
+            entries = archive.infolist()
+            names = set()
+            total = 0
+            for entry in entries:
+                name = entry.orig_filename
+                if (name.casefold() in names or name != entry.filename or entry.is_dir()
+                        or stat.S_ISLNK(entry.external_attr >> 16)):
+                    raise ValueError('duplicate or unsafe bundle member')
+                if name not in DATA_FILES | {'manifest.json', RUBRICS}:
+                    match = SNAPSHOT_PREFIX.fullmatch(name)
+                    if not match or '\\' in name:
+                        raise ValueError(f'unsafe or unknown bundle member {name!r}')
+                    if any(part in {'', '.', '..'} or UNSAFE.search(part) or DEVICES.match(part)
+                           for part in match[2].split('/')):
+                        raise ValueError(f'unsafe bundle member {name!r}')
+                names.add(name.casefold())
+                total += entry.file_size
+                if len(names) > MAX_MEMBERS or entry.file_size > MAX_MEMBER_BYTES or total > MAX_BYTES:
+                    raise ValueError('profile bundle exceeds size or member limits')
+            names = {entry.filename for entry in entries}
+            if not (DATA_FILES | {'manifest.json'}) <= names:
+                raise ValueError('profile bundle is missing required members')
+            manifest = json.loads(archive.read('manifest.json'))
+            if (not isinstance(manifest, dict) or manifest.get('format') != FORMAT
+                    or manifest.get('version') != VERSION or manifest.get('schemas') != SCHEMAS
+                    or type(manifest.get('graph_revision')) is not int or manifest['graph_revision'] < 0
+                    or type(manifest.get('include_private')) is not bool
+                    or not isinstance(manifest.get('members'), dict)):
+                raise ValueError('unsupported profile bundle manifest')
+            if names - {'manifest.json'} != set(manifest['members']):
+                raise ValueError('profile bundle members do not match the manifest')
+            private_names = names - DATA_FILES - {'manifest.json'}
+            if (private_names and not manifest['include_private']) or (manifest['include_private'] and RUBRICS not in names):
+                raise ValueError('profile bundle private members do not match the manifest')
+            files = {}
+            for name, expected in manifest['members'].items():
+                data = archive.read(name)
+                if _digest(data) != expected:
+                    raise ValueError(f'profile bundle hash mismatch for {name}')
+                files[name] = data
+    except (BadZipFile, EOFError, NotImplementedError, RecursionError, zlib.error) as error:
+        raise ValueError(f'invalid profile bundle: {error}') from error
+    return manifest, files
+
+
+def _records(files):
+    tables = {table: json.loads(files[f'{table}.json']) for table in TABLES}
+    if any(not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows) for rows in tables.values()):
+        raise ValueError('bundle tables must contain lists of records')
+    rubrics = json.loads(files.get(RUBRICS, b'{}'))
+    if (not isinstance(rubrics, dict) or any(not isinstance(text, str) for text in rubrics.values())
+            or set(rubrics) - {r['id'] for r in tables['prompt']}):
+        raise ValueError('invalid bundle rubric records')
+    for record in tables['prompt']:
+        if 'rubric' in record:
+            raise ValueError('prompt rubrics must be in the private bundle member')
+        record['rubric'] = rubrics.get(record['id'], '')
+    snapshots = {}
+    sessions = {_session_key(row['id']): row for row in tables['rl_session']}
+    for name, data in files.items():
+        match = SNAPSHOT_PREFIX.fullmatch(name)
+        if match:
+            key, relative = match.groups()
+            snapshots.setdefault(key, {})[relative] = data
+    for key, members in snapshots.items():
+        if key not in sessions or 'manifest.json' not in members:
+            raise ValueError('snapshot has no session or manifest')
+        manifest = json.loads(members['manifest.json'])
+        hashes = _snapshot_hashes(manifest)
+        if {'manifest.json', *hashes} != set(members):
+            raise ValueError('snapshot members do not match its manifest')
+        artifacts = json.loads(sessions[key]['artifacts'])
+        if (manifest['hash'] != artifacts.get('snapshot_hash')
+                or manifest['hash'] != C.payload_hash({k: v for k, v in manifest.items() if k not in ('created', 'hash')})
+                or manifest['revision'] != C.payload_hash({k: manifest[k] for k in ('notebook', 'files', 'assets')})
+                or any(_digest(members[name]) != digest for name, digest in hashes.items())
+                or hashes.get('vault/' + artifacts['worksheet']) != artifacts['worksheet_sha256']):
+            raise ValueError('private snapshot does not match the registered evidence')
+        for name in members:
+            parent = Path(name).parent
+            if any(str(p).replace('\\', '/') in members for p in (parent, *parent.parents)):
+                raise ValueError('snapshot names collide with a directory')
+    return tables, snapshots
+
+
+def _table_layout(db, table):
+    info = db.execute(f'PRAGMA table_info({table})').fetchall()
+    columns = [r['name'] for r in info if table != 'rl_event' or r['name'] != 'seq']
+    keys = ['id'] if table == 'rl_event' else [r['name'] for r in info if r['pk']]
+    return columns, keys
+
+
+def _insert(db, table, columns, record):
+    if table == 'grade':
+        # Disable legacy grade triggers for imported history; its original events arrive separately.
+        db.execute("INSERT INTO rl_meta VALUES ('assessing',?)", (record['id'],))
+    try:
+        values = tuple(record[key] for key in columns)
+        db.execute(f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", values)
+    finally:
+        if table == 'grade':
+            db.execute("DELETE FROM rl_meta WHERE key='assessing'")
+
+
+def _merge_records(db, tables, include_private):
+    result = {'added': 0, 'identical': 0, 'conflicts': [], 'tables': {}}
+    new_sessions = set()
+    for table, records in tables.items():
+        columns, keys = _table_layout(db, table)
+        counts = result['tables'][table] = {'added': 0, 'identical': 0, 'conflicts': 0}
+        lookup = f"SELECT {','.join(columns)} FROM {table} WHERE " + ' AND '.join(f'{key}=?' for key in keys)
+        seen = set()
+        for record in records:
+            if (set(record) != set(columns)
+                    or any(type(value) not in (str, int, float, type(None))
+                           or (type(value) is float and not math.isfinite(value)) for value in record.values())):
+                raise ValueError(f'invalid record in {table}')
+            identity = tuple(record[key] for key in keys)
+            if None in identity or identity in seen:
+                raise ValueError(f'duplicate or null record identity in {table}')
+            seen.add(identity)
+            old = db.execute(lookup, identity).fetchone()
+            if table == 'rl_session':
+                record['artifacts'] = _portable_artifacts(record['artifacts'])
+            if old:
+                existing = dict(old)
+                if table == 'prompt' and not include_private:
+                    existing['rubric'] = ''
+                if table == 'rl_session':
+                    existing['artifacts'] = _portable_artifacts(existing['artifacts'])
+                if existing == record:
+                    counts['identical'] += 1
+                    continue
+                reason = 'record differs'
+            else:
+                try:
+                    _insert(db, table, columns, record)
+                except sqlite3.IntegrityError as error:
+                    reason = str(error)
+                else:
+                    counts['added'] += 1
+                    if table == 'rl_session':
+                        new_sessions.add(record['id'])
+                    if table == 'rl_event':
+                        db.execute('INSERT INTO rl_outbox(event,target,updated) VALUES (?,?,?)',
+                                   (record['id'], 'obsidian', record['created']))
+                    continue
+            counts['conflicts'] += 1
+            result['conflicts'].append({'table': table, 'key': dict(zip(keys, identity)), 'reason': reason})
+        for key in ('added', 'identical'):
+            result[key] += counts[key]
+    return result, new_sessions
+
+
+def _restore_snapshots(db, root, snapshots, new_sessions):
+    from runtime.session import verify_registered_snapshot
+    for ident in sorted(new_sessions):
+        key = _session_key(ident)
+        if key not in snapshots:
+            continue
+        destination = root / key
+        destination.mkdir()
+        for name, data in snapshots[key].items():
+            path = within(destination, name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('xb') as stream:
+                stream.write(data)
+        manifest = json.loads(snapshots[key]['manifest.json'])
+        stored = db.execute('SELECT artifacts FROM rl_session WHERE id=?', (ident,)).fetchone()[0]
+        artifacts = json.loads(stored)
+        artifacts.update(snapshot=str(destination), images=[str(within(destination, item['file']))
+                                                            for item in manifest['images']])
+        verify_registered_snapshot(artifacts)
+        db.execute('UPDATE rl_session SET artifacts=? WHERE id=?', (C.canonical_json(artifacts), ident))
+
+
+def import_bundle(db, destination, manifest, files, apply):
+    """Dry-run or append records as one transaction; conflicts stop all additions."""
+    try:
+        tables, snapshots = _records(files)
+        current = store.graph_revision(db)
+        result, new_sessions = _merge_records(db, tables, manifest['include_private'])
+    except (TypeError, KeyError, AttributeError, RecursionError, OverflowError) as error:
+        raise ValueError(f'invalid bundle record: {error}') from error
+    result['status'] = 'conflict' if result['conflicts'] else ('applied' if apply else 'preview')
+    if result['conflicts'] or not apply:
+        db.rollback()
+        return result
+    root = None
+    try:
+        if any(_session_key(ident) in snapshots for ident in new_sessions):
+            parent = checked(destination.parent).resolve()
+            _outside_vault(db, parent / destination.name)
+            root = Path(tempfile.mkdtemp(prefix=f'{destination.name}.snapshots-', dir=parent))
+            _restore_snapshots(db, root, snapshots, new_sessions)
+        if result['added']:
+            revision = max(manifest['graph_revision'], current + bool(current))
+            db.execute("UPDATE rl_meta SET value=? WHERE key='graph_revision'", (str(revision),))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        if root is not None:
+            shutil.rmtree(root)
+        raise
+    return result

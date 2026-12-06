@@ -1,5 +1,7 @@
 # Teaching in the vault
 
+Place and name every note according to [the vault structure](vault-structure.md). Start new notes from its templates (`templates/obsidian/notes/`, installed in the vault's `90 Templates/`).
+
 Resolve the vault the learner selected. Search the relevant course or project index for titles, aliases and section links. A course index maps every syllabus week and objective to its week note and topic heading, including future objectives marked as uncovered. Group by the documented syllabus. Keep material with uncertain dates in a clearly linked unassigned section until alignment is established. For independent study, extend the coherent subject note. For research, link each sustained question from the project overview. Use existing source notes, attachments and mathematical notation.
 
 A week opens with previous/index/next links, goals, a short gist and a retrieval prompt. Under each topic give the full explanation, a worked example or derivation, assumptions and a precise source locator. Keep practice at the topic it tests. For a concrete open prompt use a heading such as “Practice · Product states”, the question and an empty **My answer** field. Explain that the learner can answer in chat or edit that field and say “ready”. Re-read the field on submission. Editing the note alone does not wake an assistant. Do not include the rubric, worked solution to the same item or a prefilled learner answer before submission. On return, check for an active prompt before creating another.

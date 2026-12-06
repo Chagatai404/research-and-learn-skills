@@ -1,6 +1,6 @@
 """Portable learner evidence and prerequisite routing. Run with --help."""
 import argparse
-
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -212,7 +212,8 @@ def copy_profile(source, target):
     if not source.is_file():
         raise ValueError("source profile is missing")
     target.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True) as original:
+    # closing(): a sqlite3 context manager only commits; an unclosed handle locks the file on Windows.
+    with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True)) as original:
         if original.execute("PRAGMA user_version").fetchone()[0] not in (1,2):
             raise ValueError("unsupported source")
         if original.execute("PRAGMA integrity_check").fetchone()[0] != "ok":

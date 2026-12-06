@@ -1,0 +1,48 @@
+\documentclass[a4paper,11pt]{article}
+\usepackage[a4paper,left=20mm,right=20mm,top=18mm,bottom=22mm]{geometry}
+\usepackage{xcolor}
+\usepackage{amsmath,amssymb}
+\usepackage{fontspec}
+% AMS blackboard bold has uppercase glyphs. Latin Modern Math supplies a–z.
+\newfontfamily\WorksheetMathGlyphs{latinmodern-math.otf}
+\let\WorksheetAMSBlackboard\mathbb
+\renewcommand{\mathbb}[1]{%
+  \ifnum`#1>`Z\relax
+    \mathord{\text{\WorksheetMathGlyphs\char\numexpr"1D552+`#1-`a\relax}}%
+  \else
+    \WorksheetAMSBlackboard{#1}%
+  \fi}
+\newcommand{\ket}[1]{\left| #1 \right\rangle}
+\newcommand{\bra}[1]{\left\langle #1 \right|}
+\newcommand{\braket}[2]{\left\langle #1 \middle| #2 \right\rangle}
+\providecommand{\omicron}{o}
+\providecommand{\Alpha}{\mathrm{A}}
+\providecommand{\Beta}{\mathrm{B}}
+\providecommand{\Epsilon}{\mathrm{E}}
+\providecommand{\Zeta}{\mathrm{Z}}
+\providecommand{\Eta}{\mathrm{H}}
+\providecommand{\Iota}{\mathrm{I}}
+\providecommand{\Kappa}{\mathrm{K}}
+\providecommand{\Mu}{\mathrm{M}}
+\providecommand{\Nu}{\mathrm{N}}
+\providecommand{\Omicron}{\mathrm{O}}
+\providecommand{\Rho}{\mathrm{P}}
+\providecommand{\Tau}{\mathrm{T}}
+\providecommand{\Chi}{\mathrm{X}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\makeatletter
+\def\ps@worksheet{%
+  \def\@oddhead{}\let\@evenhead\@oddhead
+  \def\@oddfoot{\small\color{gray}\WorksheetFooter\hfill\thepage}%
+  \let\@evenfoot\@oddfoot}
+\makeatother
+\pagestyle{worksheet}
+\newcommand{\Answer}[3]{%
+  \par\noindent\begin{minipage}{\linewidth}%
+    \setlength{\unitlength}{1mm}%
+    \color{gray!50}\begin{picture}(170,#1)
+      \ifnum#2>0\multiput(0,0)(0,#2){#3}{\line(1,0){170}}\fi
+      \ifnum#2=5\multiput(0,0)(5,0){35}{\line(0,1){#1}}\fi
+    \end{picture}%
+  \end{minipage}\par}
