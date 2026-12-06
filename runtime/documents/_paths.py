@@ -18,12 +18,37 @@ _UNSAFE = re.compile(r'[\x00-\x1f<>:"|?*]|[ .]$')
 _RESERVED = re.compile(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)', re.I)
 
 
-def root_dir(root):
-    path = Path(root).absolute()
+def _absolute(value):
+    path = Path(value)
+    if ".." in path.parts or (path.anchor and not path.is_absolute()):
+        raise ValueError(f"Use a path without traversal: {path}")
+    return path.absolute()
+
+
+def chosen_path(value):
+    """Canonicalize ancestors of an explicitly chosen boundary, then check the boundary."""
+    original = _absolute(value)
+    path = original.parent.resolve() / original.name
+    info = check_node(path)
+    if info is None:
+        return path
+    resolved = path.resolve(strict=True)
+    canonical = check_node(resolved)
+    if canonical is None or not os.path.samestat(info, canonical):
+        raise ValueError(f"Path identity changed: {path}")
+    return resolved
+
+
+def checked_path(value):
+    """Check every component of an internal path without following links."""
+    path = _absolute(value)
     for node in reversed((path, *path.parents)):
-        if ".." in node.parts:
-            raise ValueError(f"Traversal in directory path: {path}")
         check_node(node)
+    return path
+
+
+def root_dir(root):
+    path = chosen_path(root)
     if not path.is_dir():
         raise NotADirectoryError(path)
     return path
@@ -34,7 +59,7 @@ def check_node(path):
         info = path.lstat()
     except FileNotFoundError:
         return
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError(f"Linked path is unsupported: {path}")
     return info
 
@@ -44,6 +69,7 @@ def within(root, relative):
     if any(not part or part in {".", ".."} or _UNSAFE.search(part)
            or _RESERVED.match(part) for part in parts):
         raise ValueError(f"Expected a safe relative path: {relative}")
+    root = checked_path(root).resolve()
     path = root
     for part in parts:
         path = path / part
@@ -53,7 +79,7 @@ def within(root, relative):
 
 
 def _same_path(path, identity):
-    root_dir(path.parent)
+    checked_path(path.parent)
     current = check_node(path)
     if identity is None or current is None or not os.path.samestat(identity, current):
         raise ValueError(f"Path identity changed: {path}")
@@ -94,7 +120,7 @@ def _stable_parent(parent):
 
 @contextmanager
 def _parent(path):
-    parent = root_dir(path.parent)
+    parent = checked_path(path.parent)
     identity = parent.stat()
     descriptor = None
     if os.open in os.supports_dir_fd:
@@ -120,7 +146,7 @@ def make_dirs(root, relative):
 
 
 def _create_dirs(root, relative):
-    base = root_dir(root)
+    base = checked_path(root).resolve(strict=True)
     target = within(base, relative)
     created = []
     node = base

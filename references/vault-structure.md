@@ -6,11 +6,11 @@ Agents and people writing notes in a Research & Learn vault follow this one stru
 
 | Folder | Holds | Template | Name pattern |
 |---|---|---|---|
-| `01 Projects/<CODE> <Course name>/` | One folder per course. | `Course` | `CENG487 Quantum Computing` |
+| `01 Projects/<CODE> <Course name>/` | One folder per course. | `Course` | `QC101 Quantum Computing` |
 | `…/<course>/<CODE> <Course name>.md` | The course's main note: syllabus, week map, assessments, links to everything below. | `Course` | same as the folder |
-| `…/<course>/Lectures/` | One note per lecture or syllabus week, in order. | `Lecture` | `CENG487 03 Composite systems` |
-| `…/<course>/Topics/` | Cross-lecture topic notes that gather practice for one theme. | `Topic` | `CENG487 Entanglement` |
-| `…/<course>/Handouts/` | Printable study handouts made from lectures (PDF, plus notes if any). | — | `CENG487 Lecture 6 handout` |
+| `…/<course>/Lectures/` | One note per lecture or syllabus week, in order. | `Lecture` | `QC101 03 Composite systems` |
+| `…/<course>/Topics/` | Cross-lecture topic notes that gather practice for one theme. | `Topic` | `QC101 Entanglement` |
+| `…/<course>/Handouts/` | Printable study handouts made from lectures (PDF, plus notes if any). | — | `QC101 Lecture 6 handout` |
 | `…/<course>/Sources/` | Original course files (PDFs, slides, recitations), named as the instructor named them, plus their source notes. Keep only files that notes link to or that you annotate on the tablet; originals stay in your course folders and are indexed in place. | `Source` | as received |
 | `01 Projects/<Project>/` | One folder per research or software project. | `Research Project` or `Project` | `AMS ECAL QML` |
 | `…/<project>/<Project>.md` | The project's main note: purpose, current state, questions, decisions. | — | same as the folder |
@@ -35,7 +35,7 @@ Every note starts with flat YAML properties, so native Bases views can filter th
 | Property | Type | Used by | Meaning |
 |---|---|---|---|
 | `type` | text | all | `course`, `lecture`, `topic`, `project`, `research-project`, `concept`, `derivation`, `source`, `paper`, `decision`, `daily` |
-| `course` / `project` | text (quoted link) | lecture, topic, source, decision | `"[[CENG487 Quantum Computing]]"` |
+| `course` / `project` | text (quoted link) | lecture, topic, source, decision | `"[[QC101 Quantum Computing]]"` |
 | `domain` | text | concept, derivation | the `02 Knowledge` subfolder |
 | `status` | text | all except daily | `draft`, `active`, `complete`, `archived`; decisions use `proposed`, `accepted`, `superseded` |
 | `week` | number | lecture | syllabus week |

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from runtime.contracts import STATE_DIR_NAME
+from runtime.documents._paths import chosen_path
 
 from . import extract, paths, transcribe
 
@@ -137,7 +138,7 @@ def _select_source(db, selector):
 
 
 def add_source(path, root, scope_kind, scope_id, include=(), exclude=()):
-    root = paths.normalize(root)
+    root = chosen_path(Path(root).expanduser())
     paths.validate_root(root)
     scope_id = scope_id.strip()
     if scope_kind not in SCOPES or not scope_id:

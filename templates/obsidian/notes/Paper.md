@@ -2,7 +2,7 @@
 type: paper
 project: ""
 authors: ""
-year: 
+year:
 identifier: ""
 status: to-read
 created: "{{date}}"

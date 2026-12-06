@@ -9,7 +9,7 @@ It runs inside **Claude Code** or **Codex**, uses **Obsidian** as its interface,
 | You want to | Say something like |
 |---|---|
 | Learn toward a goal | "I want to understand quantum phase estimation. Check what I know first." |
-| Continue | "Continue CENG487." |
+| Continue | "Continue QC101." |
 | Practise on paper or a tablet | "Make me a worksheet on separability." |
 | Find something in your own material | "Where do my notes derive the Cramér–Rao bound?" |
 | Follow videos | "Build a video playlist from my syllabus, in prerequisite order." |
@@ -65,9 +65,9 @@ Optional tools add features, and everything else works without them:
 Register the folders that hold your course files, papers and notes. They are indexed where they are, and nothing is copied or uploaded.
 
 ```shell
-python scripts/workspace.py kag sources add "C:/Courses/CENG487" --scope course --id ceng487
+python scripts/workspace.py kag sources add PATH_TO_COURSE_FOLDER --scope course --id qc101
 python scripts/workspace.py kag ingest
-python scripts/workspace.py kag ask "order finding" --scope-id ceng487
+python scripts/workspace.py kag ask "order finding" --scope-id qc101
 ```
 
 Answers point to the exact file and page. Running `ingest` again only processes what changed. Files such as `.env`, keys and databases are never read. Scanned and handwritten pages are transcribed by your agent in batches you start, and they stay marked as unverified until you check them. Details: [references/kag.md](references/kag.md).

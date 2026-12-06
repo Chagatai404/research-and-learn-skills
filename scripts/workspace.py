@@ -41,6 +41,13 @@ def _date(text):
 
 
 def _read_json(value: str) -> dict:
+    if value.lstrip().startswith(("{", "[")):
+        # Inline JSON can exceed a filesystem's maximum filename length.
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            # A real filename can also start with a bracket.
+            pass
     path = Path(value)
     text = path.read_text(encoding="utf-8-sig") if path.is_file() else value
     return json.loads(text)

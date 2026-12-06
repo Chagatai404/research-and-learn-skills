@@ -1,7 +1,7 @@
 ---
 type: lecture
 course: ""
-week: 
+week:
 status: draft
 sources: []
 created: "{{date}}"

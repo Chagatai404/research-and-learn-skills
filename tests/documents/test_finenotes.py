@@ -59,7 +59,7 @@ class FineNotesTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.vault = self.root / "vault"
         self.vault.mkdir()
         self.pdf = self.vault / "sheet.pdf"
@@ -67,7 +67,7 @@ class FineNotesTests(unittest.TestCase):
         files = finenotes.create_notebook(self.vault, "Exercise", "sheet.pdf", 2, "Kinematics")
         self.assertEqual(files, ["Exercise/Exercise.notebook.md"])
         self.note = self.vault / files[0]
-        label = self.note.read_text().split("v2+device-pages=", 1)[1].split(":", 1)[0]
+        label = self.note.read_text(encoding="utf-8").split("v2+device-pages=", 1)[1].split(":", 1)[0]
         self.devices = self.note.parent / "Pages" / label
 
     def test_snapshot_verifies_approved_input(self):

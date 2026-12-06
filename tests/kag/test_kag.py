@@ -195,12 +195,12 @@ class KAGTests(unittest.TestCase):
             input_file = self.write("lecture.tex", "\\documentclass{article}\n\\begin{document}\n"
                                     "\\pagestyle{empty}\nShort\\newpage\n"
                                     f"Posterior {text}\\newpage\nBrief\n\\end{{document}}", self.base)
-            command = ["lualatex", "-interaction=nonstopmode", "-halt-on-error", str(input_file)]
+            command = ["lualatex", "-interaction=nonstopmode", "-halt-on-error", input_file.name]
         else:
             input_file = self.write("lecture.typ", f"Short #pagebreak() Posterior {text} "
                                     "#pagebreak() Brief", self.base)
-            command = ["typst", "compile", str(input_file)]
-        subprocess.run(command, cwd=self.base, check=True, capture_output=True, timeout=90)
+            command = ["typst", "compile", input_file.name]
+        subprocess.run(command, cwd=self.base.resolve(), check=True, capture_output=True, timeout=90)
         shutil.move(self.base / "lecture.pdf", self.root / "lecture.pdf")
         self.add()
         result = self.run_cli("ingest")

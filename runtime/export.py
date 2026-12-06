@@ -13,8 +13,9 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 import zlib
 
 from runtime import contracts as C
+from runtime.documents._paths import chosen_path, root_dir
 from runtime.knowledge import store
-from runtime.workspace.vault import DEVICES, UNSAFE, checked, within
+from runtime.workspace.vault import DEVICES, UNSAFE, within
 
 
 FORMAT = 'research-and-learn-profile'
@@ -69,6 +70,7 @@ def _snapshot_hashes(manifest):
 
 
 def export_bundle(db, destination, include_private=False):
+    destination = chosen_path(destination)
     _outside_vault(db, destination)
     hashes = {}
     total = 0
@@ -128,7 +130,7 @@ def _export_snapshot(archive, write, session_id, artifacts):
         return
     from runtime.session import verify_registered_snapshot
     manifest = verify_registered_snapshot(artifacts)
-    root = Path(artifacts['snapshot'])
+    root = root_dir(artifacts['snapshot'])
     hashes = _snapshot_hashes(manifest)
     write(archive, f'private/snapshots/{_session_key(session_id)}/manifest.json', _json_bytes(manifest))
     for name, expected in sorted(hashes.items()):
@@ -336,9 +338,9 @@ def import_bundle(db, destination, manifest, files, apply):
     root = None
     try:
         if any(_session_key(ident) in snapshots for ident in new_sessions):
-            parent = checked(destination.parent).resolve()
-            _outside_vault(db, parent / destination.name)
-            root = Path(tempfile.mkdtemp(prefix=f'{destination.name}.snapshots-', dir=parent))
+            destination = chosen_path(destination)
+            _outside_vault(db, destination)
+            root = Path(tempfile.mkdtemp(prefix=f'{destination.name}.snapshots-', dir=destination.parent))
             _restore_snapshots(db, root, snapshots, new_sessions)
         if result['added']:
             revision = max(manifest['graph_revision'], current + bool(current))

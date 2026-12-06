@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from runtime.contracts import GENERATED_ROOT
+from runtime.documents._paths import check_node, checked_path, chosen_path
 
 CONFIG_FILES = {"core-plugins.json", "graph.json", "types.json", "bookmarks.json"}
 GENERATED = (
@@ -24,30 +25,15 @@ UNSAFE = re.compile(r'[\x00-\x1f<>:"|?*]|[ .]$')
 DEVICES = re.compile(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)', re.I)
 
 
-def check_node(path):
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
-        raise ValueError(f"Linked path is unsupported: {path}")
-
-
 def checked(path):
-    path = Path(path)
-    if ".." in path.parts or (path.anchor and not path.is_absolute()):
-        raise ValueError(f"Use a path without traversal: {path}")
-    path = path.absolute()
-    for part in reversed((path, *path.parents)):
-        check_node(part)
-    return path
+    return checked_path(path)
 
 
 def vault_root(vault):
-    root = checked(vault)
+    root = chosen_path(vault)
     if not root.is_dir():
         raise NotADirectoryError(root)
-    return root.resolve(strict=True)
+    return root
 
 
 def within(root, relative):
@@ -89,8 +75,9 @@ def config_folder(root):
 
 
 def state_root(root, state_dir):
-    state = checked(state_dir)
-    if state.resolve().is_relative_to(root):
+    root = vault_root(root)
+    state = chosen_path(state_dir)
+    if state.is_relative_to(root):
         raise ValueError("Receipts and backups must be outside the vault")
     return state
 

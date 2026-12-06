@@ -21,10 +21,11 @@ class WorkspaceTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.vault = Path(self.temp.name) / "vault"
+        base = Path(self.temp.name).resolve()
+        self.vault = base / "vault"
         self.config = self.vault / ".custom"
         self.config.mkdir(parents=True)
-        self.state = Path(self.temp.name) / "desktop-state"
+        self.state = base / "desktop-state"
         self.generated = self.vault / GENERATED_ROOT
         self.home = self.generated / "Home.md"
         self.user_note = self.vault / "My prerequisite.md"

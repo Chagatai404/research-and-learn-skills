@@ -18,7 +18,7 @@ from runtime import contracts as C
 from runtime import loop
 from runtime.workspace.vault import vault_root, within, state_root, checked
 from runtime.documents._limits import CaptureBudget, MAX_ASSETS, MAX_PAGES, MAX_SIDECARS, limit
-from runtime.documents._paths import (_remove_if_same, make_dirs, publish, publish_directory,
+from runtime.documents._paths import (_remove_if_same, chosen_path, make_dirs, publish, publish_directory,
                                       read_stable, root_dir, staging_dir)
 from runtime.documents import finenotes, snapshot, worksheet
 from runtime.knowledge import store
@@ -96,7 +96,7 @@ def document_status(db, attempt: str, vault) -> dict:
     """Latest locally observed notebook revision; never claims remote sync completion."""
     vault = _vault(vault)
     art = _session_artifacts(db, attempt)
-    if Path(art.get("vault", vault)) != vault:
+    if chosen_path(art.get("vault", vault)) != vault:
         raise ValueError("worksheet belongs to another vault")
     state = snapshot.status(vault, art["notebook"])
     notebook = finenotes.read_notebook(vault, art["notebook"])
@@ -141,12 +141,24 @@ def _sealed_snapshot(dest, revision, art):
 def verify_registered_snapshot(artifacts):
     """Recheck registered evidence and the ordered file paths exposed to the assessor."""
     try:
-        dest = root_dir(artifacts["snapshot"])
+        registered = Path(artifacts["snapshot"])
+        dest = root_dir(registered)
         if not artifacts["snapshot_hash"]:
             raise ValueError("missing registered snapshot digest")
         manifest = _sealed_snapshot(dest, None, artifacts)
-        images = [str(within(dest, record["file"])) for record in manifest["images"]]
-        if images != artifacts["images"]:
+        images = [within(dest, record["file"]).resolve() for record in manifest["images"]]
+        recorded = []
+        for value in artifacts["images"]:
+            path = Path(value)
+            if registered.is_absolute() and path.is_relative_to(registered):
+                # Rebase the original chosen root while still validating every child.
+                path = within(dest, path.relative_to(registered))
+            elif path.is_absolute():
+                path = checked(path)
+            else:
+                raise ValueError("registered snapshot image list changed")
+            recorded.append(path.resolve())
+        if images != recorded:
             raise ValueError("registered snapshot image list changed")
         return manifest
     except (KeyError, TypeError, OSError, RecursionError) as error:
@@ -162,7 +174,7 @@ def freeze_submission(db, attempt: str, vault, state_dir, confirm_complete: bool
     art = _session_artifacts(db, attempt)
     state_dir = state_root(vault, state_dir)
     checked(state_dir / "snapshots")
-    if Path(art.get("vault", vault)) != vault:
+    if chosen_path(art.get("vault", vault)) != vault:
         raise ValueError("worksheet belongs to another vault")
     if art.get("snapshot_hash"):
         verify_registered_snapshot(art)

@@ -8,7 +8,7 @@ Last updated 2026-12-06.
 | Claude Code and Codex packages | Tested | Both ZIPs are extracted and run in the test suite |
 | Profiles from version 1.3 | Tested | The same file keeps working in both versions |
 | Worksheet PDFs | Tested | LuaLaTeX and Typst, with quantum computing and statistics content |
-| Android tablet with FineNotes 3.0.0 and Syncthing | Tested once | Samsung SM-X510, one page: worksheet to tablet, writing and erasing, back to the PC, page image for grading |
+| Android tablet with FineNotes 3.0.0 and Syncthing | Tested once | Samsung tablet, one page: worksheet to tablet, writing and erasing, back to the PC, page image for grading |
 | Obsidian 1.15.1 on Windows | Partly tested | Generated pages, list queries and a route map opened. Sorting of longer lists was not checked |
 | Saved desktop layouts | Not automated | Arrange the panes once, then save them with Obsidian's Workspaces feature |
 | Sync delay on a tablet | Not measured | |
