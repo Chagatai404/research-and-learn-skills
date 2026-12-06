@@ -5,11 +5,19 @@ import os
 import stat
 from pathlib import Path
 
+# Protection is by NAME only: nothing inspects file contents. Patterns match the whole file name
+# at any depth, so text and backup copies such as ``id_ed25519.txt`` or ``private.key.md`` are caught.
 HARD_FILES = (
-    ".env*", ".dev.vars", "*.pem", "*.key", "id_rsa*", "*credential*", "*secret*",
+    ".env*", "*.env", "*.env.*", ".dev.vars", "*.pem", "*.pem.*", "*.key", "*.key.*",
+    "*.p12*", "*.pfx*", "*.ppk*", "*.jks*", "*.keystore*", "*.kdbx*", "*.gpg", "*.gpg.*", "*.asc.*",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "id_xmss*",
+    "*_rsa", "*_rsa.*", "*_dsa", "*_dsa.*", "*_ecdsa", "*_ecdsa.*", "*_ed25519", "*_ed25519.*",
+    "authorized_keys*", "known_hosts*", ".netrc*", "_netrc*", ".npmrc*", ".pypirc*", ".pgpass*",
+    ".git-credentials*", ".htpasswd*", "*credential*", "*secret*",
     "*.sqlite*", "*.db", "*.lock", "*.jsonl",
 )
 HARD_DIRS = {
+    ".ssh", ".aws", ".gnupg", ".gpg", ".azure", ".kube", ".docker", ".gcloud", ".password-store",
     ".git", "node_modules", ".venv", "venv", "site-packages", "target", ".next",
     "dist", "build", "__pycache__", ".cache", ".obsidian", ".trash", ".stfolder",
     ".stversions", ".wrangler",

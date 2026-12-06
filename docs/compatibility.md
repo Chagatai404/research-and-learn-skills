@@ -4,7 +4,8 @@ Last updated 2026-12-06.
 
 | Area | Status | Detail |
 |---|---|---|
-| Windows 11, Python 3.11 and 3.14 | Tested | Full automated test suite |
+| Windows 11, Python 3.11 and 3.14 | Tested | Full automated test suite on a real computer |
+| Linux and macOS, Python 3.11 and 3.12 | Automated tests only | GitHub runs the suite on Ubuntu (worksheets with LuaLaTeX) and macOS (worksheets with Typst). Obsidian and the agent hosts were not tried there |
 | Claude Code and Codex packages | Tested | Both ZIPs are extracted and run in the test suite |
 | Profiles from version 1.3 | Tested | The same file keeps working in both versions |
 | Worksheet PDFs | Tested | LuaLaTeX and Typst, with quantum computing and statistics content |
@@ -13,7 +14,6 @@ Last updated 2026-12-06.
 | Saved desktop layouts | Not automated | Arrange the panes once, then save them with Obsidian's Workspaces feature |
 | Sync delay on a tablet | Not measured | |
 | iPad | Not tested | |
-| macOS and Linux | Not tested | The release workflow runs the tests on Linux, but no release has used it yet |
 | Starting in Codex and continuing in Claude Code | Not tested end to end | Both use the same files and commands |
 | Whether it improves learning | Not evaluated | The tests check the software, not educational results |
 

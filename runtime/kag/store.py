@@ -73,6 +73,8 @@ def _initialize(db):
                 raise
             db.execute(FALLBACK)
             db.execute("CREATE INDEX chunk_document ON chunk(document)")
+    if "ctime" not in {row[1] for row in db.execute("PRAGMA table_info(document)")}:
+        db.execute("ALTER TABLE document ADD COLUMN ctime INTEGER")  # additive; NULL means unknown
     transcribe.initialize(db)
 
 
@@ -137,6 +139,31 @@ def _select_source(db, selector):
     raise ValueError(f"Unknown KAG source: {selector}")
 
 
+def require_scope(db, scope_id):
+    """Fail on a scope no registered source uses, instead of returning unfiltered results."""
+    if scope_id is None:
+        return
+    known = _table_sql(db, "source") and db.execute(
+        "SELECT 1 FROM source WHERE scope_id = ? LIMIT 1", (scope_id,)).fetchone()
+    if not known:
+        raise ValueError(f"Unknown KAG scope: {scope_id}")
+
+
+def _check_scope_kind(db, scope_kind, scope_id):
+    other = db.execute("SELECT scope_kind FROM source WHERE scope_id = ? AND scope_kind != ? LIMIT 1",
+                       (scope_id, scope_kind)).fetchone()
+    if other:
+        raise ValueError(f"Scope ID {scope_id!r} is already used by a {other[0]} source; "
+                         f"one scope ID belongs to one kind")
+
+
+def invalidate_links(db, document):
+    """Drop concept mentions for a document whose chunk rows are about to change."""
+    for table in ("kag_mention", "kag_link_state"):
+        if _table_sql(db, table):
+            db.execute(f"DELETE FROM {table} WHERE document = ?", (document,))
+
+
 def add_source(path, root, scope_kind, scope_id, include=(), exclude=()):
     root = chosen_path(Path(root).expanduser())
     paths.validate_root(root)
@@ -146,6 +173,7 @@ def add_source(path, root, scope_kind, scope_id, include=(), exclude=()):
     with connect(path, write=True, new_root=root) as db:
         if any(Path(source["root"]) == root for source in _sources(db)):
             raise ValueError(f"Source is already registered: {root}")
+        _check_scope_kind(db, scope_kind, scope_id)
         cursor = db.execute(
             "INSERT INTO source(root, scope_kind, scope_id, include, exclude, added) VALUES (?, ?, ?, ?, ?, ?)",
             (str(root), scope_kind, scope_id, json.dumps(paths.normalize_globs(include)),
@@ -220,18 +248,20 @@ def _store_result(db, source_id, relpath, suffix, digest, info, result, cached, 
     reason = cached["error"] if cached else result.error
     pages = cached["pages"] if cached else len(result.pages)
     document = db.execute(
-        """INSERT INTO document(source, relpath, kind, sha256, mtime, size, pages,
+        """INSERT INTO document(source, relpath, kind, sha256, mtime, size, ctime, pages,
                                 status, extractor, error, indexed)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(source, relpath) DO UPDATE SET
                kind=excluded.kind, sha256=excluded.sha256, mtime=excluded.mtime, size=excluded.size,
-               pages=excluded.pages, status=excluded.status, extractor=excluded.extractor,
-               error=excluded.error, indexed=excluded.indexed
+               ctime=excluded.ctime, pages=excluded.pages, status=excluded.status,
+               extractor=excluded.extractor, error=excluded.error, indexed=excluded.indexed
            RETURNING id""",
         (source_id, relpath, suffix, digest, info.st_mtime_ns if info else None,
-         info.st_size if info else None, pages, status, extractor, reason, _now()),
+         info.st_size if info else None, info.st_ctime_ns if info else None,
+         pages, status, extractor, reason, _now()),
     ).fetchone()[0]
     if old:
+        invalidate_links(db, document)  # mentions point at chunk row IDs that are about to change
         db.execute("DELETE FROM chunk WHERE document = ?", (document,))
         db.execute("DELETE FROM transcript_chunk WHERE document = ?", (document,))
         db.execute("DELETE FROM page WHERE document = ?", (document,))
@@ -288,8 +318,8 @@ def _index_notebook(db, source_id, root, file, relpath, old, counts, dry_run):
             counts["unchanged"] += 1
             _record_status(counts, old["status"])
             if not dry_run:
-                db.execute("UPDATE document SET mtime = ?, size = ? WHERE id = ?",
-                           (info.st_mtime_ns, info.st_size, old["id"]))
+                db.execute("UPDATE document SET mtime = ?, size = ?, ctime = ? WHERE id = ?",
+                           (info.st_mtime_ns, info.st_size, info.st_ctime_ns, old["id"]))
             return True
         keyed = [(number, key) for number, key in enumerate(keys, 1) if key]
         has_cache = _table_sql(db, "transcript_current")
@@ -316,7 +346,15 @@ def _index_notebook(db, source_id, root, file, relpath, old, counts, dry_run):
     return True
 
 
-def _index_file(db, source_id, file, relpath, suffix, old, tools, counts, dry_run, scratch, pdf_mode):
+def _unchanged_stamp(old, info):
+    """True when size, mtime and ctime all match, so the file cannot have changed cheaply."""
+    ctime = old["ctime"] if "ctime" in old.keys() else None
+    return (ctime is not None and old["mtime"] == info.st_mtime_ns and old["size"] == info.st_size
+            and ctime == info.st_ctime_ns)
+
+
+def _index_file(db, source_id, file, relpath, suffix, old, tools, counts, dry_run, scratch, pdf_mode,
+                rehash=False):
     info = digest = cached = result = None
     format_name = extract.FORMATS[suffix]
     extractor = extract.pdf_extractor(tools, pdf_mode) if suffix == "pdf" else None
@@ -325,10 +363,13 @@ def _index_file(db, source_id, file, relpath, suffix, old, tools, counts, dry_ru
         info = file.lstat()
         if paths.is_link(info) or not stat.S_ISREG(info.st_mode):
             return False
-        if same_extractor and old["mtime"] == info.st_mtime_ns and old["size"] == info.st_size:
+        if same_extractor and not rehash and _unchanged_stamp(old, info):
             counts["unchanged"] += 1
             _record_status(counts, old["status"])
             return True
+        limit = extract.input_limit(suffix)
+        if info.st_size > limit:
+            raise ValueError(f"file is {info.st_size} bytes; the limit for .{suffix} files is {limit} bytes")
         with _open_regular(file, info) as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
             same = same_extractor and old["sha256"] == digest
@@ -352,7 +393,8 @@ def _index_file(db, source_id, file, relpath, suffix, old, tools, counts, dry_ru
         counts["unchanged"] += 1
         _record_status(counts, old["status"])
         if not dry_run:
-            db.execute("UPDATE document SET mtime = ? WHERE id = ?", (info.st_mtime_ns, old["id"]))
+            db.execute("UPDATE document SET mtime = ?, size = ?, ctime = ? WHERE id = ?",
+                       (info.st_mtime_ns, info.st_size, info.st_ctime_ns, old["id"]))
     else:
         counts["changed" if old else "new"] += 1
         status = cached["status"] if cached else result.status if result else "ok"
@@ -374,7 +416,7 @@ def _matches_pdf_rule(file, relpath, pattern):
     return False
 
 
-def ingest(path, source=None, dry_run=False, *, pdf_override=None):
+def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False):
     started = time.perf_counter()
     path = paths.normalize(path)
     counts = dict.fromkeys(("new", "changed", "unchanged", "removed", "unsupported",
@@ -417,12 +459,14 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None):
                                      if _matches_pdf_rule(file, relpath, rule["pattern"])), "auto") \
                         if suffix == "pdf" else "auto"
                     retained = _index_file(db, source_id, file, relpath, suffix, old.get(relpath),
-                                           tools, counts, dry_run, path.parent, pdf_mode)
+                                           tools, counts, dry_run, path.parent, pdf_mode, rehash)
                 if retained:
                     old.pop(relpath, None)
             removed.extend((row["id"],) for relpath, row in old.items()
                            if not any((root / relpath).is_relative_to(folder) for folder in inaccessible))
         if not dry_run:
+            for (document,) in removed:
+                invalidate_links(db, document)
             db.executemany("DELETE FROM chunk WHERE document = ?", removed)
             db.executemany("DELETE FROM document WHERE id = ?", removed)
     return {**counts, "removed": len(removed), "dry_run": dry_run,
@@ -441,6 +485,71 @@ def _excerpt(text, term):
     return ("…" if start else "") + text[start:end].strip() + ("…" if end < len(text) else "")
 
 
+def provenance_sql(db):
+    """SQL expressions and joins giving each chunk its transcript provenance and confidence."""
+    if _table_sql(db, "transcript_chunk"):
+        return ("""CASE WHEN t.verified = 1 THEN 'verified'
+                        WHEN t.id IS NOT NULL THEN 'machine, unverified' ELSE 'text-layer' END""",
+                "t.confidence",
+                "LEFT JOIN transcript_chunk tc ON tc.chunk_id = chunk.rowid "
+                "LEFT JOIN transcript t ON t.id = tc.transcript")
+    return "'text-layer'", "NULL", ""
+
+
+PER_DOCUMENT = 3   # passages one distinct document may return while other documents still match
+
+
+def document_key(sha, document):
+    """Identical files (same SHA-256) are one document; files without a hash stand alone."""
+    return sha or f"id:{document}"
+
+
+def diversify(items, limit, doc_of, per_document=PER_DOCUMENT):
+    """Pick up to ``limit`` items from a rank-ordered list.
+
+    At most ``per_document`` come from any one document while other documents still have matches;
+    any remaining places are then filled by rank. The result keeps the original (rank) order.
+    """
+    chosen, spill, counts = [], [], {}
+    for index, item in enumerate(items):
+        if len(chosen) >= limit:
+            break
+        doc = doc_of(item)
+        if counts.get(doc, 0) < per_document:
+            counts[doc] = counts.get(doc, 0) + 1
+            chosen.append(index)
+        else:
+            spill.append(index)
+    chosen.extend(spill[:limit - len(chosen)])
+    return [items[index] for index in sorted(chosen)]
+
+
+def candidates(rows, pool, doc_of, dup_of, locator_of):
+    """Stream rank-ordered rows into at most ``pool`` unique entries without buffering every match.
+
+    A row that repeats an earlier row's ``dup_of`` key is recorded as another location of it.
+    Entries over the per-document cap are kept (up to the pool) only to fill places by rank.
+    """
+    seen, within, spill, counts = {}, [], [], {}
+    for row in rows:
+        key = dup_of(row)
+        entry = seen.get(key)
+        if entry is not None:
+            entry["copies"].append(locator_of(row))
+            continue
+        if len(within) >= pool:
+            break
+        doc = doc_of(row)
+        entry = {"row": row, "copies": [], "index": len(seen)}
+        seen[key] = entry
+        if counts.get(doc, 0) < PER_DOCUMENT:
+            counts[doc] = counts.get(doc, 0) + 1
+            within.append(entry)
+        elif len(spill) < pool:
+            spill.append(entry)
+    return sorted(within + spill[:max(pool - len(within), 0)], key=lambda entry: entry["index"])
+
+
 def ask(path, query, scope_id=None, limit=8):
     if limit < 1:
         raise ValueError("Passage limit must be positive")
@@ -448,14 +557,9 @@ def ask(path, query, scope_id=None, limit=8):
     if not words:
         return {"passages": []}
     with connect(path) as db:
+        require_scope(db, scope_id)
         fts = _fts_enabled(db)
-        if _table_sql(db, "transcript_chunk"):
-            transcription = """CASE WHEN t.verified = 1 THEN 'verified'
-                                WHEN t.id IS NOT NULL THEN 'machine, unverified' ELSE 'text-layer' END"""
-            confidence = "t.confidence"
-            joins = "LEFT JOIN transcript_chunk tc ON tc.chunk_id = chunk.rowid LEFT JOIN transcript t ON t.id = tc.transcript"
-        else:
-            transcription, confidence, joins = "'text-layer'", "NULL", ""
+        transcription, confidence, joins = provenance_sql(db)
         if fts:
             snippet = "snippet(chunk, 0, '', '', ' … ', 32)"
             rank = "bm25(chunk)"
@@ -471,19 +575,27 @@ def ask(path, query, scope_id=None, limit=8):
             params.append(scope_id)
         rows = db.execute(
             f"""SELECT {snippet} AS snippet, locator, s.root, s.scope_kind, s.scope_id, {rank} AS rank,
-                       {transcription} AS transcription, {confidence} AS confidence
+                       {transcription} AS transcription, {confidence} AS confidence,
+                       d.id AS document, d.sha256 AS sha, chunk.page AS page, chunk.rowid AS rowid
                 FROM chunk JOIN document d ON d.id = chunk.document JOIN source s ON s.id = d.source
                 {joins}
                 WHERE {predicate}
-                ORDER BY rank, s.id, d.relpath, chunk.page, chunk.rowid LIMIT ?""",
-            (*params, limit),
+                ORDER BY rank, s.id, d.relpath, chunk.page, chunk.rowid""",
+            params,
         )
+        entries = candidates(
+            rows, max(limit * 10, 50),
+            doc_of=lambda row: document_key(row["sha"], row["document"]),
+            dup_of=lambda row: (row["sha"], row["page"], row["snippet"]) if row["sha"] else row["rowid"],
+            locator_of=lambda row: row["locator"])
+        picked = diversify(entries, limit, lambda entry: document_key(entry["row"]["sha"], entry["row"]["document"]))
         return {"passages": [
             {"text": row["snippet"] if fts else _excerpt(row["snippet"], _fold(words[0])),
              "locator": row["locator"], "source": row["root"],
              "scope": {"kind": row["scope_kind"], "id": row["scope_id"]},
-             "rank": row["rank"], "transcription": row["transcription"], "confidence": row["confidence"]}
-            for row in rows
+             "rank": row["rank"], "transcription": row["transcription"], "confidence": row["confidence"],
+             "duplicate_locators": entry["copies"]}
+            for entry in picked for row in (entry["row"],)
         ]}
 
 

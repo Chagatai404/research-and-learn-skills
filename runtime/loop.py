@@ -85,7 +85,7 @@ def rank_plan(plan, today, policy, limit):
     routing_states = dict(plan['states'])
     for decision in plan['tasks']:
         if decision['outcome'] and decision['task'] in routing_states:
-            routing_states[decision['task']] = {'levels': {'routine': {'satisfied': True, 'stale': False, 'due': False}}}
+            routing_states[decision['task']] = {'levels': {'routine': {'satisfied': True, 'stale': False, 'due': False, 'last_success': None}}}
     result = frank.next_actions(plan["graph"], plan["goal"], routing_states, policy,
                                 pending=None, today=today, limit=limit)
     result["graph_revision"] = plan["data"]["graph_revision"]

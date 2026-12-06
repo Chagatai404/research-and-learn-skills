@@ -43,15 +43,34 @@ def _excerpt(text, terms):
     return ("…" if start else "") + text[start:end].strip() + ("…" if end < len(text) else "")
 
 
-def _row_passage(row):
-    return {"chunk": row["rowid"], "text": row["text"], "locator": row["locator"],
-            "source": row["root"], "scope": {"kind": row["scope_kind"], "id": row["scope_id"]},
-            "transcription": "text-layer"}
+def _doc(row):
+    return store.document_key(row["sha"], row["document"])
 
 
-_SELECT = ("SELECT chunk.rowid AS rowid, chunk.text AS text, chunk.locator AS locator, s.root AS root, "
-           "s.scope_kind AS scope_kind, s.scope_id AS scope_id "
-           "FROM chunk JOIN document d ON d.id = chunk.document JOIN source s ON s.id = d.source")
+def _dup(row):
+    """Identical files (same SHA-256) repeat the same passage; list it once."""
+    return (row["sha"], row["page"], row["text"]) if row["sha"] else row["rowid"]
+
+
+def _passages(rows, pool):
+    """Rank-ordered passages: one per identical-file passage, at most PER_DOCUMENT per document
+    (others only fill remaining places), with the other locations of each duplicate."""
+    return [{"chunk": entry["row"]["rowid"], "text": entry["row"]["text"],
+             "locator": entry["row"]["locator"], "source": entry["row"]["root"],
+             "scope": {"kind": entry["row"]["scope_kind"], "id": entry["row"]["scope_id"]},
+             "transcription": entry["row"]["transcription"], "confidence": entry["row"]["confidence"],
+             "doc": _doc(entry["row"]), "copies": entry["copies"]}
+            for entry in store.candidates(rows, pool, _doc, _dup, lambda row: row["locator"])]
+
+
+def _select(db):
+    """Same provenance and confidence as ``store.ask`` (older indexes read as text-layer)."""
+    transcription, confidence, joins = store.provenance_sql(db)
+    return ("SELECT chunk.rowid AS rowid, chunk.text AS text, chunk.locator AS locator, s.root AS root, "
+            "s.scope_kind AS scope_kind, s.scope_id AS scope_id, d.id AS document, d.sha256 AS sha, "
+            "chunk.page AS page, "
+            f"{transcription} AS transcription, {confidence} AS confidence "
+            f"FROM chunk JOIN document d ON d.id = chunk.document JOIN source s ON s.id = d.source {joins}")
 
 
 def _lexical(db, terms, scope_id, pool):
@@ -61,16 +80,16 @@ def _lexical(db, terms, scope_id, pool):
     extra = (scope_id,) if scope_id is not None else ()
     if store._fts_enabled(db):
         query = " OR ".join(f'"{term}"' for term in terms)
-        rows = db.execute(f"{_SELECT} WHERE chunk MATCH ?{scope} ORDER BY bm25(chunk), chunk.rowid LIMIT ?",
-                          (query, *extra, pool)).fetchall()
-        return [_row_passage(row) for row in rows]
+        rows = db.execute(f"{_select(db)} WHERE chunk MATCH ?{scope} ORDER BY bm25(chunk), chunk.rowid",
+                          (query, *extra))
+        return _passages(rows, pool)
     db.create_function("fold", 1, store._fold)
     clauses = " OR ".join("fold(chunk.text) LIKE ?" for _ in terms)
-    rows = db.execute(f"{_SELECT} WHERE ({clauses}){scope}",
+    rows = db.execute(f"{_select(db)} WHERE ({clauses}){scope}",
                       (*[f"%{t}%" for t in terms], *extra)).fetchall()
     scored = sorted(((-sum(t in store._fold(r["text"]) for t in terms), r["rowid"], r) for r in rows),
                     key=lambda item: item[:2])
-    return [_row_passage(r) for _, _, r in scored[:pool]]
+    return _passages((r for _, _, r in scored), pool)
 
 
 def _linked(db, node_id, scope_id, terms, pool):
@@ -79,7 +98,7 @@ def _linked(db, node_id, scope_id, terms, pool):
         return []
     scope = " AND s.scope_id = ?" if scope_id is not None else ""
     rows = db.execute(
-        f"{_SELECT} JOIN kag_mention m ON m.chunk = chunk.rowid AND m.document = d.id "
+        f"{_select(db)} JOIN kag_mention m ON m.chunk = chunk.rowid AND m.document = d.id "
         f"WHERE m.node = ?{scope} GROUP BY chunk.rowid",
         (node_id, *((scope_id,) if scope_id is not None else ()))).fetchall()
     scored = []
@@ -87,7 +106,7 @@ def _linked(db, node_id, scope_id, terms, pool):
         folded = store._fold(row["text"])
         scored.append((-sum(term in folded for term in terms), row["rowid"], row))
     scored.sort(key=lambda item: item[:2])
-    return [_row_passage(row) for _, _, row in scored[:pool]]
+    return _passages((row for _, _, row in scored), pool)
 
 
 def _question_nodes(nodes, question):
@@ -106,25 +125,27 @@ def retrieve(kag_db, question, profile_db=None, scope_id=None, goal=None,
     if limit < 1 or budget_chars < 1:
         raise ValueError("limit and budget must be positive")
     terms = _terms(question)
-    profile = knowledge.open_profile(profile_db)
-    try:
-        nodes = knowledge.load_nodes(profile)
-        named = _question_nodes(nodes, question)
-        targets = set(knowledge.goal_targets(profile, goal))
-        named.sort(key=lambda pair: (pair[0]["id"] not in targets, pair[0]["id"]))
-        named_ids = {node["id"] for node, _ in named}
-        prerequisites = {}
-        for node, _ in named:
-            for prereq in knowledge.direct_prerequisites(profile, node["id"]):
-                if prereq in nodes and prereq not in named_ids:
-                    prerequisites.setdefault(prereq, node["id"])
-    finally:
-        if profile is not None:
-            profile.close()
-    pool = max(limit * 4, 20)
-    ranked = {tier: [] for tier in TIERS}
-    why = {}
     with store.connect(Path(kag_db)) as db:
+        store.require_scope(db, scope_id)
+        profile = knowledge.open_profile(profile_db)
+        try:
+            nodes = knowledge.scope_nodes(db, knowledge.load_nodes(profile), scope_id)
+            named = _question_nodes(nodes, question)
+            targets = set(knowledge.goal_targets(profile, goal, scope_id))
+            named.sort(key=lambda pair: (pair[0]["id"] not in targets, pair[0]["id"]))
+            named_ids = {node["id"] for node, _ in named}
+            prerequisites = {}
+            for node, _ in named:
+                for prereq in knowledge.direct_prerequisites(profile, node["id"], scope_id):
+                    if prereq in nodes and prereq not in named_ids:
+                        prerequisites.setdefault(prereq, node["id"])
+        finally:
+            if profile is not None:
+                profile.close()
+        pool = max(limit * 4, 20)
+        ranked = {tier: [] for tier in TIERS}
+        why = {}
+
         def add(tier, passages, reason):
             for passage in passages:
                 key = passage["chunk"]
@@ -157,10 +178,12 @@ def retrieve(kag_db, question, profile_db=None, scope_id=None, goal=None,
         if signature in signatures:
             signatures[signature]["copies"].append(passage["locator"])
             continue
-        entry = {"key": key, "copies": []}
+        entry = {"key": key, "copies": list(passage["copies"])}
         signatures[signature] = entry
         kept.append(entry)
     passages, used = [], 0
+    # At most PER_DOCUMENT passages per distinct document while others match; then fill by rank.
+    kept = store.diversify(kept, limit, lambda entry: why[entry["key"]]["passage"]["doc"])
     for entry in kept:
         if len(passages) >= limit:
             break
@@ -175,7 +198,7 @@ def retrieve(kag_db, question, profile_db=None, scope_id=None, goal=None,
         passages.append({
             "tier": TIERS[best_tier[key]], "text": text, "locator": passage["locator"],
             "source": passage["source"], "scope": passage["scope"],
-            "transcription": passage["transcription"],
+            "transcription": passage["transcription"], "confidence": passage["confidence"],
             "why": "; ".join(why[key]["reasons"][t] for t in TIERS if t in why[key]["reasons"]),
             "score": round(fused[key], 6), "duplicate_locators": entry["copies"],
         })

@@ -96,6 +96,7 @@ def _refresh_document(db, document):
 
 
 def _activate_page(db, document, number, locator, transcript):
+    store.invalidate_links(db, document)  # chunk rows change, so recorded mentions are stale
     db.execute("DELETE FROM chunk WHERE rowid IN (SELECT chunk_id FROM transcript_chunk WHERE document = ? AND page = ?)",
                (document, number))
     db.execute("DELETE FROM transcript_chunk WHERE document = ? AND page = ?", (document, number))

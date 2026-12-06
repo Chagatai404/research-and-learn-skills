@@ -197,6 +197,7 @@ def run_data(args):
             with closing(store.open_store(copy)) as db:
                 return export.export_bundle(db, args.destination, args.include_private)
     manifest, files = export.read_bundle(args.source)
+    export.assert_profile_outside_vault(args.db)
     if args.apply:
         with closing(store.open_store(args.db)) as db:
             return export.import_bundle(db, args.db, manifest, files, apply=True)
@@ -287,6 +288,7 @@ def _dispatch_db(db, args, today) -> dict:
             result["outbox_pending"] = len(store.scope_events(db, binding[0] if binding else 'personal',
                                                               after=int(cursor[0]) if cursor else 0))
             result["workspace"] = provision.status(args.vault, args.state_dir)
+            result["receipts"] = result["workspace"]["receipts"]
         else:
             result["outbox_pending"] = len(store.pending_outbox(db))
         return result

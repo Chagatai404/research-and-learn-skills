@@ -30,6 +30,8 @@ def add_commands(subparsers):
     ingest = commands.add_parser("ingest", help="Refresh the index incrementally")
     ingest.add_argument("--source", metavar="ID")
     ingest.add_argument("--dry-run", action="store_true")
+    ingest.add_argument("--rehash", action="store_true",
+                        help="Hash every file instead of trusting size, mtime and ctime")
     ask = commands.add_parser("ask", help="Find source passages with exact locators")
     ask.add_argument("query")
     ask.add_argument("--scope-id")
@@ -68,7 +70,7 @@ def dispatch(args) -> dict:
             return store.remove_source(path, args.selector)
         return store.list_sources(path)
     if command == "ingest":
-        return store.ingest(path, args.source, args.dry_run)
+        return store.ingest(path, args.source, args.dry_run, rehash=args.rehash)
     if command == "ask":
         return store.ask(path, args.query, args.scope_id, args.limit)
     if command == "status":

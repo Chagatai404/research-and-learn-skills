@@ -298,3 +298,48 @@ class OrderIndependence(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConcurrentErase(unittest.TestCase):
+    def files(self):
+        return {"p": {
+            "A": entry(pf(vv={"A": 2}, texts=[el("ink.1", "A.2", v="a")]), "h", "pa"),
+            "B": entry(pf(vv={"B": 2}, texts=[el("ink.1", "B.2", v="b")]), "h", "pb"),
+            "C": entry(pf(vv={"A": 2}, tomb=[{"id": "ink.1", "l": "texts", "d": "C.1"}]), "h", "pc")}}
+
+    def metas(self):
+        return {d: meta([{"id": "p", "c": 1, "key": "k"}] if d == "A" else [], listing(("p", 1)))
+                for d in "ABC"}
+
+    def test_unseen_write_survives_with_warning_in_any_order(self):
+        outcomes = set()
+        for order in itertools.permutations("ABC"):
+            f = self.files()
+            m = self.metas()
+            r = run([], {d: m[d] for d in order}, {"p": {d: f["p"][d] for d in order}})
+            self.assertEqual(texts(r), [("ink.1", "b")])
+            self.assertEqual(len(r.warnings), 1)
+            self.assertIn("ink.1", r.warnings[0])
+            outcomes.add(repr((r.pages, r.warnings)))
+        self.assertEqual(len(outcomes), 1)
+
+    def test_erase_that_saw_both_removes_both(self):
+        f = self.files()
+        f["p"]["C"] = entry(pf(vv={"A": 2, "B": 2}, tomb=[{"id": "ink.1", "l": "texts"}]), "h", "pc")
+        r = run([], self.metas(), f)
+        self.assertEqual((texts(r), r.warnings), ([], []))
+
+    def test_erase_does_not_resurrect_superseded_version(self):
+        f = {"p": {"A": entry(pf(vv={"A": 2, "B": 1}, texts=[el("e", "A.2", v="new")])),
+                   "B": entry(pf(vv={"B": 1}, texts=[el("e", "B.1", v="old")])),
+                   "C": entry(pf(vv={"A": 2}, tomb=[{"id": "e"}]))}}
+        self.assertEqual(texts(run([], {}, f)), [])
+
+    def test_deleted_page_stale_sidecar_reported(self):
+        m = {"A": meta([{"id": "p", "c": 1, "key": "k", "gone": True}], listing(("p", 2)))}
+        r = run([], m, {"p": {"A": entry(pf(rev=1), "h", "pa")}})
+        self.assertEqual(r.pages, [])
+        self.assertTrue(r.warnings and "pa" in r.warnings[0])
+        m = {"A": meta([{"id": "p", "c": 1, "key": "k", "gone": True}], {})}
+        r = run([], m, {"p": {"A": entry(pf(rev=1), "h", "pa")}})
+        self.assertEqual(r.awaiting, {"pa"})

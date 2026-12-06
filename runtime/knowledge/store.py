@@ -209,28 +209,87 @@ def _needs_backup(path: Path) -> bool:
         db.close()
 
 
+def _workspace_edges(db):
+    """Required edges of every scoped workspace graph as (scope, parent, child)."""
+    yield from db.execute(
+        "SELECT m.scope, m.target, m.member FROM rl_group_member m JOIN rl_group g "
+        "ON g.scope=m.scope AND g.target=m.target AND g.grp=m.grp WHERE g.optional=0")
+    yield from db.execute("SELECT g.scope, t.goal, t.target FROM rl_goal_target t JOIN rl_goal g ON g.id=t.goal")
+
+
+def _assert_acyclic_after(db, renames: dict) -> None:
+    """Raise when renaming nodes (old -> surviving) would create a prerequisite cycle in any scope."""
+    graphs: dict = {}
+    for scope, parent, child in _workspace_edges(db):
+        graphs.setdefault(scope, {}).setdefault(renames.get(parent, parent), set()).add(renames.get(child, child))
+    for scope, edges in graphs.items():
+        state: dict = {}
+        for start in sorted(edges):
+            if start in state:
+                continue
+            stack = [(start, iter(sorted(edges.get(start, ()))))]
+            state[start] = 1
+            while stack:
+                node, children = stack[-1]
+                for child in children:
+                    if state.get(child) == 1:
+                        raise ValueError(
+                            f"Legacy merge would make workspace prerequisite cycle {node} -> {child} in scope "
+                            f"{scope!r}. Remove the requirement between the two capabilities first, or restore the "
+                            "profile from a backup made before the merge (profile.py backup/restore).")
+                    if child not in state:
+                        state[child] = 1
+                        stack.append((child, iter(sorted(edges.get(child, ())))))
+                        break
+                else:
+                    state[node] = 2
+                    stack.pop()
+
+
+def check_legacy_merge(db, source: str, target: str) -> None:
+    """Validate the whole scoped workspace graph before a legacy `profile.py merge`."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='rl_group'").fetchone():
+        _assert_acyclic_after(db, {source: target})
+
+
 def _reconcile_legacy_merges(db) -> None:
     """Follow capabilities merged by legacy `profile.py merge` (old ID kept as an alias).
 
     Goal targets and requirement groups move to the surviving capability, so its evidence keeps
-    counting; the stale workspace node is archived. Runs on every open and is idempotent.
+    counting; the stale workspace node is archived. Runs on every open and is idempotent. The
+    whole rewrite is validated first and applied in the caller's transaction, so a conflict
+    leaves the profile untouched.
     """
     merged = db.execute(
         "SELECT n.id, a.cap FROM rl_node n JOIN alias a ON a.name=n.id "
         "WHERE n.kind='capability' AND n.status='admitted' AND a.cap!=n.id "
         "AND NOT EXISTS(SELECT 1 FROM capability c WHERE c.id=n.id)").fetchall()
+    if not merged:
+        return
+    _assert_acyclic_after(db, {old: new for old, new in merged})
     for old, new in merged:
         db.execute("UPDATE OR IGNORE rl_goal_target SET target=? WHERE target=?", (new, old))
         db.execute("DELETE FROM rl_goal_target WHERE target=?", (old,))
-        db.execute("INSERT OR IGNORE INTO rl_group SELECT scope, ?, grp, optional, source, created "
-                   "FROM rl_group WHERE target=?", (new, old))
-        db.execute("UPDATE OR IGNORE rl_group_member SET target=? WHERE target=?", (new, old))
-        db.execute("DELETE FROM rl_group_member WHERE target=?", (old,))
-        db.execute("DELETE FROM rl_group WHERE target=?", (old,))
+        for scope, grp in db.execute("SELECT scope, grp FROM rl_group WHERE target=?", (old,)).fetchall():
+            name, n = grp, 1
+            while db.execute("SELECT 1 FROM rl_group WHERE scope=? AND target=? AND grp=?",
+                             (scope, new, name)).fetchone():
+                name, n = f"{grp}~{old}" + (f"~{n}" if n > 1 else ""), n + 1  # keep distinct groups distinct
+            db.execute("INSERT INTO rl_group SELECT scope, ?, ?, optional, source, created FROM rl_group "
+                       "WHERE scope=? AND target=? AND grp=?", (new, name, scope, old, grp))
+            db.execute("UPDATE rl_group_member SET target=?, grp=? WHERE scope=? AND target=? AND grp=?",
+                       (new, name, scope, old, grp))
+            db.execute("DELETE FROM rl_group WHERE scope=? AND target=? AND grp=?", (scope, old, grp))
         db.execute("UPDATE OR IGNORE rl_group_member SET member=? WHERE member=?", (new, old))
         db.execute("DELETE FROM rl_group_member WHERE member=?", (old,))
         db.execute("UPDATE rl_node SET status='archived' WHERE id=?", (old,))
         record_event(db, "node.merged", {"id": old, "into": new}, "runtime", "legacy profile merge")
+
+
+def is_abandoned(db, attempt: str) -> bool:
+    """An answered prompt with no grade was closed by `abandon`; that state is terminal."""
+    row = db.execute("SELECT answered FROM prompt WHERE id=?", (attempt,)).fetchone()
+    return bool(row and row[0] and not db.execute("SELECT 1 FROM grade WHERE id=?", (attempt,)).fetchone())
 
 
 def abandon_attempt(db, attempt: str, reason: str) -> dict:
@@ -677,9 +736,11 @@ def start_attempt(db, scope: str, capability: str, question: str, rubric: str = 
 
 def update_session(db, session_id: str, state: str, artifacts: Optional[dict] = None) -> None:
     C.require_known(state, C.ATTEMPT_STATES, "state")
-    row = db.execute("SELECT artifacts FROM rl_session WHERE id=?", (session_id,)).fetchone()
+    row = db.execute("SELECT artifacts, attempt FROM rl_session WHERE id=?", (session_id,)).fetchone()
     if not row:
         raise ValueError(f"unknown session {session_id}")
+    if state != "closed" and is_abandoned(db, row["attempt"]):
+        raise ValueError("attempt was abandoned; open a new attempt instead")
     merged = json.loads(row[0])
     for key in ("mode", "rubric_revision", "expected_revision"):
         if key in (artifacts or {}) and key in merged and artifacts[key] != merged[key]:
@@ -695,6 +756,8 @@ def bind_attempt(db, attempt, mode):
     prompt = db.execute("SELECT rubric,scope,answered FROM prompt WHERE id=?", (attempt,)).fetchone()
     if not prompt:
         raise ValueError("unknown attempt")
+    if is_abandoned(db, attempt):
+        raise ValueError("attempt was abandoned; open a new attempt instead")
     session = db.execute("SELECT id,artifacts FROM rl_session WHERE attempt=?", (attempt,)).fetchone()
     artifacts = json.loads(session["artifacts"]) if session else {}
     original = db.execute(f"SELECT {_legacy_mode_sql('?1')}", (attempt,)).fetchone()[0]
@@ -789,6 +852,12 @@ def _typed_rubric_ids(text):
     return ids or None
 
 
+ASSESSMENT_FIELDS = ("attempt_id", "scope", "response", "verdict", "assistance", "mode", "rationale", "criteria",
+                     "transcription_confidence", "rubric_revision", "snapshot_hash", "capability",
+                     "corrects_grade_revision", "assessor")
+CRITERION_FIELDS = ("id", "verdict", "note")
+
+
 def commit_assessment(db, proposal: dict, expected_revision: int, today=None) -> dict:
     """Validate and commit one assessment proposal with its event and outbox rows.
 
@@ -817,6 +886,8 @@ def commit_assessment(db, proposal: dict, expected_revision: int, today=None) ->
         raise ValueError("unknown attempt")
     if prompt["scope"] != proposal["scope"]:
         raise ValueError("proposal scope does not match the attempt")
+    if is_abandoned(db, proposal["attempt_id"]):
+        raise ValueError("attempt was abandoned; open a new attempt instead")
     rubric_revision = C.sha256_text(prompt["rubric"] or "")
     if proposal.get("rubric_revision", "") not in ("", rubric_revision):
         raise ValueError("proposal was graded against a different rubric revision")
@@ -875,6 +946,16 @@ def commit_assessment(db, proposal: dict, expected_revision: int, today=None) ->
         if previous[0] != digest:
             raise ValueError("this submission was already assessed differently; use a revision-checked correction")
         return {"status": "duplicate", "graph_revision": graph_revision(db), "event_id": previous[1]}
+    # Only a new submission is held to the field allowlist; an exact retry of older records is not.
+    unknown = sorted(set(proposal) - set(ASSESSMENT_FIELDS))
+    if unknown:
+        raise ValueError(f"unknown assessment field(s): {', '.join(map(str, unknown))}")
+    for criterion in criteria:
+        extra = sorted(set(criterion) - set(CRITERION_FIELDS))
+        if extra:
+            raise ValueError(f"unknown criterion field(s): {', '.join(map(str, extra))}")
+        if "note" in criterion and not isinstance(criterion["note"], str):
+            raise ValueError("criterion note must be text")
     current = graph_revision(db)
     if current != expected_revision:
         return {"status": "conflict", "graph_revision": current, "event_id": None}

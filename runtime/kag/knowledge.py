@@ -124,31 +124,66 @@ def load_nodes(profile):
     return nodes
 
 
-def direct_prerequisites(profile, node_id):
-    """Direct prerequisite node IDs of a target (requirement groups and the legacy table)."""
+def _columns(db, table):
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
+def scope_nodes(kag, nodes, scope_id):
+    """Nodes visible in a scope: the profile record's own scope matches, or an in-scope document
+    mentions the node. With no scope every node is visible."""
+    if scope_id is None:
+        return nodes
+    mentioned = set()
+    if kag.execute("SELECT 1 FROM sqlite_master WHERE name = 'kag_mention'").fetchone():
+        mentioned = {row[0] for row in kag.execute(
+            "SELECT DISTINCT m.node FROM kag_mention m JOIN document d ON d.id = m.document "
+            "JOIN source s ON s.id = d.source WHERE s.scope_id = ?", (scope_id,))}
+    return {key: node for key, node in nodes.items()
+            if node["scope"] == scope_id or key in mentioned}
+
+
+def direct_prerequisites(profile, node_id, scope_id=None):
+    """Direct prerequisite node IDs of a target (requirement groups and the legacy table).
+
+    With a scope, only requirement groups owned by that scope or by the unscoped ``personal``
+    owner count; groups owned by other scopes are not returned.
+    """
     if profile is None:
         return []
     tables = _tables(profile)
     found = []
     if "rl_group_member" in tables:
-        found += [row[0] for row in profile.execute(
-            "SELECT member FROM rl_group_member WHERE target = ? ORDER BY member", (node_id,))]
+        sql = "SELECT member FROM rl_group_member WHERE target = ?"
+        params = [node_id]
+        if scope_id is not None and "scope" in _columns(profile, "rl_group_member"):
+            sql += " AND scope IN (?, 'personal')"
+            params.append(scope_id)
+        found += [row[0] for row in profile.execute(sql + " ORDER BY member", params)]
     if "prerequisite" in tables:
         found += [row[0] for row in profile.execute(
             "SELECT prereq FROM prerequisite WHERE target = ? ORDER BY prereq", (node_id,))]
     return list(dict.fromkeys(found))
 
 
-def goal_targets(profile, goal):
-    """Target node IDs of a goal given by ID or legacy name."""
+def goal_targets(profile, goal, scope_id=None):
+    """Target node IDs of a goal given by ID or legacy name.
+
+    With a scope, a goal owned by another scope contributes nothing. Legacy goals belong to the
+    unscoped ``personal`` owner.
+    """
     if profile is None or not goal:
         return []
     tables = _tables(profile)
     found = []
     if "rl_goal_target" in tables:
-        found += [row[0] for row in profile.execute(
-            "SELECT target FROM rl_goal_target WHERE goal = ?", (goal,))]
-    if "goal" in tables:
+        if scope_id is None:
+            found += [row[0] for row in profile.execute(
+                "SELECT target FROM rl_goal_target WHERE goal = ?", (goal,))]
+        else:
+            found += [row[0] for row in profile.execute(
+                "SELECT t.target FROM rl_goal_target t JOIN rl_goal g ON g.id = t.goal "
+                "WHERE t.goal = ? AND g.scope = ?", (goal, scope_id))]
+    if "goal" in tables and scope_id in (None, "personal"):
         found += [row[0] for row in profile.execute("SELECT cap FROM goal WHERE name = ?", (goal,))]
     return list(dict.fromkeys(found))
 
@@ -158,8 +193,8 @@ def goal_targets(profile, goal):
 # ---------------------------------------------------------------------------
 def _fingerprint(chunks):
     digest = hashlib.sha256()
-    for _, page, text in chunks:
-        digest.update(f"{page}\0{len(text)}\0".encode())
+    for rowid, page, text in chunks:  # the row ID binds mentions to chunk identity
+        digest.update(f"{rowid}\0{page}\0{len(text)}\0".encode())
         digest.update(text.encode("utf-8", "surrogatepass"))
     return digest.hexdigest()
 
@@ -182,6 +217,7 @@ def link(kag_db, profile_db, scope_id=None):
         return stats
     current = {node_id: node["sig"] for node_id, node in nodes.items()}
     with store.connect(Path(kag_db), write=True) as db:
+        store.require_scope(db, scope_id)
         for statement in SCHEMA:
             db.execute(statement)
         sql = ("SELECT d.id FROM document d JOIN source s ON s.id = d.source WHERE d.status = 'ok'"

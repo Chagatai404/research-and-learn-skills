@@ -5,6 +5,7 @@ import re
 import shutil
 import string
 import subprocess
+import threading
 import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -20,6 +21,20 @@ OFFICE = {"docx", "pptx", "odt"}
 CHUNK_SIZE = 1200
 OVERLAP = 200
 PDF_EXTRACTOR_VERSION = 2
+MiB = 1024 * 1024
+# Resource limits. They are generous (a 700-page, 100 MB textbook PDF is far below every one) and
+# only stop pathological or runaway inputs. A file over a limit gets a per-file error.
+INPUT_LIMITS = {                      # bytes read from one file, by format
+    "plain": 64 * MiB, "html": 64 * MiB, "notebook": 256 * MiB,
+    "pdf": 1024 * MiB, "docx": 256 * MiB, "pptx": 256 * MiB, "odt": 256 * MiB,
+}
+MAX_TOOL_OUTPUT = 256 * MiB           # bytes of stdout accepted from pdftotext, pandoc, pdfinfo
+MAX_STDERR = 64 * 1024                # bytes of stderr kept for error messages
+MAX_TEXT_CHARS = 128_000_000          # decoded characters in one document
+MAX_PAGES = 20_000                    # PDF pages (or other page units) in one document
+MAX_CHUNKS = 250_000                  # passages kept for one document
+MAX_NOTEBOOK_CELLS = 100_000          # cells in one notebook
+TOOL_TIMEOUT = 120                    # seconds per subprocess
 _SCANNER = re.compile(r"scanner pro|camscanner|adobe scan|samsung notes|microsoft lens|genius scan",
                       re.IGNORECASE)
 _PAGE_SIZE = re.compile(r"^Page\s*(\d*)\s+size:\s*([\d.]+)\s+x\s+([\d.]+)\s+pts", re.MULTILINE)
@@ -81,20 +96,111 @@ def sparse_page(text: str) -> bool:
     return sum(not char.isspace() for char in text) < 40
 
 
-def _run(tool: str, args: list[str], stream=subprocess.DEVNULL) -> str:
-    result = subprocess.run([tool, *args], stdin=stream, capture_output=True, timeout=120)
-    if result.returncode:
-        reason = result.stderr.decode("utf-8", errors="replace").strip()[:1000]
-        raise ValueError(reason or f"exited with status {result.returncode}")
-    return result.stdout.decode("utf-8", errors="replace")
+def read_limited(stream, limit, what="file"):
+    """Read at most ``limit`` bytes in bounded steps; fail rather than buffer more."""
+    parts, total = [], 0
+    while True:
+        part = stream.read(min(MiB, limit + 1 - total))
+        if not part:
+            return b"".join(parts)
+        parts.append(part)
+        total += len(part)
+        if total > limit:
+            raise ValueError(f"{what} exceeds the {limit}-byte input limit")
+
+
+def copy_limited(source, target, limit):
+    total = 0
+    while True:
+        part = source.read(min(MiB, limit + 1 - total))
+        if not part:
+            return total
+        total += len(part)
+        if total > limit:
+            raise ValueError(f"file exceeds the {limit}-byte input limit")
+        target.write(part)
+
+
+def _run(tool: str, args: list[str], stream=None, *, limit=None, input_limit=None, timeout=None) -> str:
+    """Run a tool, streaming stdin and capping stdout, stderr and elapsed time."""
+    limit = MAX_TOOL_OUTPUT if limit is None else limit
+    timeout = TOOL_TIMEOUT if timeout is None else timeout
+    process = subprocess.Popen([tool, *args], stdin=subprocess.DEVNULL if stream is None else subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    problems, output, errors = [], bytearray(), bytearray()
+
+    def kill(reason):
+        problems.append(reason)
+        process.kill()
+
+    def feed():
+        sent = 0
+        cap = input_limit if input_limit is not None else INPUT_LIMITS["pdf"]
+        try:
+            while True:
+                part = stream.read(min(MiB, cap + 1 - sent))
+                if not part:
+                    break
+                sent += len(part)
+                if sent > cap:
+                    kill(f"input exceeds the {cap}-byte input limit")
+                    break
+                process.stdin.write(part)
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                process.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+    def drain(pipe, buffer, cap, reason):
+        while True:
+            part = pipe.read(65536)
+            if not part:
+                return
+            if len(buffer) < cap:
+                buffer.extend(part[:cap - len(buffer) + 1])
+                if reason and len(buffer) > cap:
+                    kill(reason)
+
+    threads = [threading.Thread(target=drain, args=(process.stdout, output, limit,
+                                                    f"output exceeds the {limit}-byte limit"), daemon=True),
+               threading.Thread(target=drain, args=(process.stderr, errors, MAX_STDERR, None), daemon=True)]
+    if stream is not None:
+        threads.append(threading.Thread(target=feed, daemon=True))
+    for thread in threads:
+        thread.start()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        for thread in threads:
+            thread.join(5)
+        for pipe in (process.stdout, process.stderr):
+            pipe.close()
+    if problems:
+        raise ValueError(f"{Path(tool).name}: {problems[0]}")
+    if process.returncode:
+        reason = bytes(errors).decode("utf-8", errors="replace").strip()[:1000]
+        raise ValueError(reason or f"exited with status {process.returncode}")
+    return bytes(output).decode("utf-8", errors="replace")
 
 
 def _notebook_text(text: str) -> str:
     parts = []
-    for cell in json.loads(text)["cells"]:
+    cells = json.loads(text)["cells"]
+    if len(cells) > MAX_NOTEBOOK_CELLS:
+        raise ValueError(f"notebook has more than {MAX_NOTEBOOK_CELLS} cells")
+    for cell in cells:
         if cell["cell_type"] == "markdown":
             parts.append("".join(cell["source"]))
     markdown = "\n\n".join(parts)
+    if len(markdown) > MAX_TEXT_CHARS:
+        raise ValueError(f"notebook text exceeds the {MAX_TEXT_CHARS}-character limit")
     # JSON escape sequences can decode to lone surrogates that SQLite cannot store.
     markdown.encode("utf-8")
     return markdown
@@ -177,9 +283,12 @@ def extract(kind: str, stream, tools: dict, scratch: Path, *, pdf_mode="auto") -
             with TemporaryDirectory(prefix="kag-", dir=scratch) as temporary:
                 copy = Path(temporary) / "input.pdf"
                 with copy.open("wb") as target:
-                    shutil.copyfileobj(stream, target)
-                text = _run(tools["pdftotext"], ["-layout", "-enc", "UTF-8", str(copy), "-"])
+                    copy_limited(stream, target, INPUT_LIMITS["pdf"])
+                text = _run(tools["pdftotext"], ["-l", str(MAX_PAGES + 1), "-layout", "-enc", "UTF-8",
+                                                 str(copy), "-"])
                 pages = tuple(text.removesuffix("\f").split("\f"))
+                if len(pages) > MAX_PAGES:
+                    raise ValueError(f"document has more than {MAX_PAGES} pages")
                 if pdf_mode == "require":
                     pending = suppressed = frozenset(range(1, len(pages) + 1))
                 elif pdf_mode == "auto":
@@ -189,9 +298,11 @@ def extract(kind: str, stream, tools: dict, scratch: Path, *, pdf_mode="auto") -
                     pending = suppressed | frozenset(number for number, text in enumerate(pages, 1)
                                                      if sparse_page(text))
         elif kind in OFFICE:
-            pages = (_run(tools[name], ["-f", kind, "-t", "plain", "-"], stream),)
+            pages = (_run(tools[name], ["-f", kind, "-t", "plain", "-"], stream,
+                          input_limit=INPUT_LIMITS[kind]),)
         else:
-            text = stream.read().decode("utf-8-sig", errors="replace")
+            text = read_limited(stream, INPUT_LIMITS[kind]) \
+                .decode("utf-8-sig", errors="replace")
             if kind == "html":
                 parser = _HTMLText()
                 parser.feed(text)
@@ -203,10 +314,32 @@ def extract(kind: str, stream, tools: dict, scratch: Path, *, pdf_mode="auto") -
     except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError,
             subprocess.SubprocessError) as exc:
         return Extraction("error", name, error=str(exc))
+    problem = check_output(pages)
+    if problem:
+        return Extraction("error", name, error=problem)
     status = "ok"
     if kind == "pdf" and len(pending) * 2 > len(pages):
         status = "needs_transcription"
     return Extraction(status, name, pages, pending_pages=pending, suppressed_pages=suppressed)
+
+
+def check_output(pages):
+    """Return an error message when decoded text or the passage count exceeds a limit."""
+    total = sum(map(len, pages))
+    if total > MAX_TEXT_CHARS:
+        return f"decoded text has {total} characters; the limit is {MAX_TEXT_CHARS}"
+    if len(pages) > MAX_PAGES:
+        return f"document has {len(pages)} pages; the limit is {MAX_PAGES}"
+    step = CHUNK_SIZE - OVERLAP - 100  # boundary search can shorten a chunk by up to 100 characters
+    estimate = sum(-(-len(page) // step) for page in pages)
+    if estimate > MAX_CHUNKS:
+        return f"document would need about {estimate} chunks; the limit is {MAX_CHUNKS}"
+    return None
+
+
+def input_limit(suffix):
+    """Byte limit for a file with this extension (without the dot)."""
+    return INPUT_LIMITS.get(FORMATS.get(suffix), INPUT_LIMITS["plain"])
 
 
 def chunks(text: str):

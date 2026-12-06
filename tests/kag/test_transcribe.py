@@ -96,7 +96,11 @@ class TranscriptionTests(unittest.TestCase):
         self.assertEqual(self.submit([row]), {"submitted": 1, "unchanged": 0})
         self.assertEqual(self.submit([row]), {"submitted": 0, "unchanged": 1})
         hits = store.ask(self.db, "Gaussian")["passages"]
-        self.assertEqual({hit["locator"] for hit in hits}, {"lesson.pdf#page=1", "duplicate.pdf#page=1"})
+        hit, = hits  # the duplicate scan is the same document: one passage, the other location listed
+        self.assertEqual(sorted([hit["locator"], *hit["duplicate_locators"]]),
+                         ["duplicate.pdf#page=1", "lesson.pdf#page=1"])
+        self.assertEqual({store.ask(self.db, "Gaussian", scope_id=scope)["passages"][0]["locator"]
+                          for scope in ("first", "second")}, {"lesson.pdf#page=1", "duplicate.pdf#page=1"})
         self.assertTrue(all(hit["transcription"] == "machine, unverified" for hit in hits))
         self.assertTrue(all(hit["confidence"] == "medium" for hit in hits))
         self.assertEqual([(s["scope_id"], s["done"]) for s in transcribe.status(self.db)["scopes"]],
@@ -121,7 +125,8 @@ class TranscriptionTests(unittest.TestCase):
         store.add_source(self.db, late, "project", "late")
         self.assertEqual(store.ingest(self.db)["extractions"], 0)
         self.assertEqual(transcribe.status(self.db)["done"], 3)
-        self.assertEqual(len(store.ask(self.db, "Bayesian")["passages"]), 3)
+        hit, = store.ask(self.db, "Bayesian")["passages"]  # three identical scans: one passage
+        self.assertEqual(len(hit["duplicate_locators"]), 2)
         _make_scan(scan, "0 0 0")
         store.ingest(self.db)
         self.assertEqual(transcribe.status(self.db)["pending"], 1)

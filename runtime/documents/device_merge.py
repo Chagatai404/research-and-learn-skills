@@ -134,21 +134,20 @@ def _supersedes(a, b):
     return _seen(a["vv"], b["d"]) and not _seen(b["vv"], a["d"])
 
 
-def _erased(eid, list_name, version, files):
-    for file in files:
-        for erasure in file.tomb:
-            if erasure["id"] != eid or (erasure.get("l") is not None and erasure["l"] != list_name):
-                continue
-            d = version["d"]
-            if d is None or _seen(file.vv, d):
-                return True
-            if isinstance(erasure.get("d"), str) and erasure["d"] == d:
-                return True
-    return False
+def _erasures(eid, list_name, files):
+    """Erasures (with the erasing file) that target this element."""
+    return [(file, erasure) for file in files for erasure in file.tomb
+            if erasure["id"] == eid and (erasure.get("l") is None or erasure["l"] == list_name)]
 
 
-def _merge_list(list_name, original_elements, files):
-    """files: _File objects sorted by device."""
+def _observed(version, file, erasure):
+    """The erasure removes exactly the versions it names or whose file it had seen."""
+    d = version["d"]
+    return d is None or _seen(file.vv, d) or (isinstance(erasure.get("d"), str) and erasure["d"] == d)
+
+
+def _merge_list(list_name, original_elements, files, warnings):
+    """files: _File objects sorted by device. Appends warnings for kept concurrent writes."""
     order = []
     known = set()
     versions = {}
@@ -186,17 +185,23 @@ def _merge_list(list_name, original_elements, files):
                      if not any(_supersedes(o, v) for o in candidates if o is not v)]
         if not survivors:
             raise ValueError(f"Inconsistent version vectors for element {eid!r} in list {list_name!r}")
+        erasures = _erasures(eid, list_name, files)
+        remaining = [v for v in survivors
+                     if not any(_observed(v, f, e) for f, e in erasures)]
+        if not remaining:
+            continue
         creator = _change(eid)
         creator = creator[0] if creator else None
-        by_device = {v["device"]: v for v in survivors}
+        by_device = {v["device"]: v for v in remaining}
         if creator is not None and creator in by_device:
             chosen = by_device[creator]
         elif creator is not None:
-            chosen = min(survivors, key=lambda v: v["device"])
+            chosen = min(remaining, key=lambda v: v["device"])
         else:
-            chosen = max(survivors, key=lambda v: v["device"])
-        if _erased(eid, list_name, chosen, files):
-            continue
+            chosen = max(remaining, key=lambda v: v["device"])
+        if erasures:
+            warnings.append(f"Erasure of {eid} in list {list_name} had not observed write "
+                            f"{chosen['d'] or chosen['device']!r}; the write was kept")
         merged.append(copy.deepcopy(chosen["element"]))
     return merged
 
@@ -219,11 +224,11 @@ def merge_pages(original, metas, page_files, *, page_fields, element_lists, max_
     warnings = []
     awaiting = set()
     pages = []
-    for page_id in ordered:
+
+    def check(page_id):
         page_file_map = files.get(page_id, {})
-        devices = sorted(page_file_map)
         page_awaiting = False
-        for device in devices:
+        for device in sorted(page_file_map):
             file = page_file_map[device]
             entry = listed.get(page_id, {}).get(device)
             if entry is None or file.rev > entry["rev"]:
@@ -239,6 +244,13 @@ def merge_pages(original, metas, page_files, *, page_fields, element_lists, max_
         if page_id not in registers and not page_awaiting:
             warnings.append(f"Page {page_id} has files but no register")
 
+    # Deleted pages are skipped from the result but their sidecars are still checked.
+    for page_id in sorted(pid for pid, reg in registers.items() if reg[2] and not pid.startswith("~")):
+        check(page_id)
+    for page_id in ordered:
+        check(page_id)
+        page_file_map = files.get(page_id, {})
+        devices = sorted(page_file_map)
         file_list = [page_file_map[d] for d in devices]
         source = registers[page_id][3] if page_id in registers else {}
         page = {k: copy.deepcopy(v) for k, v in source.items()
@@ -246,6 +258,6 @@ def merge_pages(original, metas, page_files, *, page_fields, element_lists, max_
         page["id"] = page_id
         base = original_by_id.get(page_id, {})
         for list_name in element_lists:
-            page[list_name] = _merge_list(list_name, base.get(list_name), file_list)
+            page[list_name] = _merge_list(list_name, base.get(list_name), file_list, warnings)
         pages.append((page, [f.path for f in file_list]))
     return MergeResult(pages=pages, warnings=sorted(warnings), awaiting=awaiting)

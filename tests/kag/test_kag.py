@@ -26,7 +26,7 @@ class KAGTests(unittest.TestCase):
     def run_cli(self, *args):
         return commands.dispatch(self.parser.parse_args(["kag", "--kag-db", str(self.db), *args]))
 
-    def add(self, root=None, scope="STAT363", *options):
+    def add(self, root=None, scope="PHYS101", *options):
         return self.run_cli("sources", "add", str(root or self.root),
                             "--scope", "course", "--id", scope, *options)
 
@@ -95,7 +95,8 @@ class KAGTests(unittest.TestCase):
             result = self.run_cli("ingest")
             self.assertEqual((result["new"], result["extractions"], extractor.call_count), (2, 1, 1))
         for query in ("öğrenme", "ogrenme"):
-            self.assertEqual(len(self.run_cli("ask", query)["passages"]), 2)
+            both, = self.run_cli("ask", query)["passages"]  # identical files: one passage, two locations
+            self.assertEqual(sorted([both["locator"], *both["duplicate_locators"]]), ["one.md", "other/two.txt"])
             passage, = self.run_cli("ask", query, "--scope-id", "STAT303")["passages"]
             self.assertEqual(passage["locator"], "other/two.txt")
             self.assertEqual(passage["source"], str(second.resolve()))

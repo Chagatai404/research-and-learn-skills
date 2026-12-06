@@ -3,15 +3,35 @@
 Register a folder under a course, project, or knowledge scope, then ingest it
 before searching. Commands return JSON.
 
+Run these from the plugin directory. Use a folder that exists on your machine in place of
+`notes/PHYS101` (relative or absolute, with either path separator style); the commands below
+work the same on Linux, macOS and Windows.
+
 ```sh
-python scripts/workspace.py kag sources add "/path/to/course" --scope course --id STAT363
+python scripts/workspace.py kag sources add notes/PHYS101 --scope course --id PHYS101
 python scripts/workspace.py kag sources list
-python scripts/workspace.py kag ingest --source STAT363 --dry-run
-python scripts/workspace.py kag ingest --source STAT363
-python scripts/workspace.py kag ask "conditional variance" --scope-id STAT363 --limit 8
+python scripts/workspace.py kag ingest --source PHYS101 --dry-run
+python scripts/workspace.py kag ingest --source PHYS101
+python scripts/workspace.py kag ask "conditional variance" --scope-id PHYS101 --limit 8
 python scripts/workspace.py kag status
-python scripts/workspace.py kag sources remove "/path/to/course"
+python scripts/workspace.py kag sources remove notes/PHYS101
 ```
+
+A scope ID belongs to one kind: `sources add` refuses an ID already used by a
+source of another kind (for example `PHYS101` as a project after a course).
+`ask --scope-id`, `retrieve --scope-id` and `kag-link --scope-id` fail with an
+error for a scope no source uses, instead of searching everything. With a
+scope, `retrieve` returns a concept, goal, prerequisite edge or mention only if
+it belongs to that scope: the concept's profile scope matches, or an in-scope
+document mentions it; a goal owned by another scope contributes nothing.
+`retrieve` labels each passage with the same provenance and confidence as `ask`.
+
+`ask` and `retrieve` return a passage once when several files have the same
+SHA-256, and list the other locations in `duplicate_locators`. One distinct
+document returns at most 3 passages while other documents still match. Any
+remaining places are then filled by rank, so a long textbook cannot crowd out
+short notes. Scores and order are unchanged, and no file name or kind is
+preferred.
 
 `--source` and `sources remove` accept the numeric source ID, the registered
 path, or a scope ID that identifies exactly one source. Several source folders
@@ -28,7 +48,14 @@ as `*.md` match names at any depth. Use root-relative patterns such as
 `handouts/**/*.pdf` to restrict a subtree. Excludes take precedence. Hidden
 directories require an explicitly named include segment, such as
 `**/.reading/**`. Credential-like files, databases, build and dependency
-directories, and Obsidian metadata are always excluded. Symbolic links and
+directories, and Obsidian metadata are always excluded. This protection is
+based on names only and never inspects file contents. It covers common SSH
+key names (`id_rsa*`, `id_ed25519*`, `*_ed25519` and similar, with text or
+backup suffixes), `.env*`, `*.pem*`, `*.key*`, keystores, `.netrc`, `.npmrc`,
+`.pypirc`, `*credential*`, `*secret*`, and the folders `.ssh`, `.aws`,
+`.gnupg`, `.azure`, `.kube` and `.docker`. A sensitive note under any other
+name is not detected: keep it outside registered sources or add an `--exclude`
+pattern for it. Symbolic links and
 Windows reparse points within source trees are skipped.
 
 Plain text, Markdown, LaTeX, HTML, and notebook Markdown cells are read
@@ -40,7 +67,11 @@ are counted in `status`. A PDF with a majority of sparse pages is marked
 `needs_transcription`. Ingest indexes the text layer and queues sparse pages
 for transcription.
 
-Ingest checks file size and modification time before hashing. Equal content
+Ingest checks file size, modification time and, where the platform records a
+change time, the inode change time (`ctime`) before hashing, which catches a
+same-size edit whose modification time was restored. Windows records only a
+creation time, so run `kag ingest --rehash` there, or after restoring files
+from a backup, to hash every file and compare. Equal content
 across sources shares extraction work when its format uses the same extractor.
 Ingest reports new, changed, unchanged, and removed documents, along with
 unsupported files, documents needing transcription, errors, extraction
@@ -50,6 +81,17 @@ ingest. Missing extractors and read failures are stored with a reason. To
 refresh unchanged files after an extractor or permission change, remove and
 re-add the source with its original options before ingesting. Removing a source
 deletes its index rows.
+
+Resource limits keep one file from exhausting memory or disk. A file over a
+limit is recorded with a clear error in `status`, and ingest continues with the
+other files. Inputs are read in bounded steps, and `pdftotext` and `pandoc`
+output is read as a stream and stopped at its cap. Limits (see
+`runtime/kag/extract.py`): input size 64 MiB for text, Markdown, LaTeX and
+HTML; 256 MiB for notebooks and DOCX, PPTX and ODT; 1 GiB for PDF. Also 256 MiB
+of tool output, 128 million decoded characters, 20,000 pages, 250,000 passages
+and 100,000 notebook cells per document. A 700-page, 100 MB textbook is well
+within every limit. These are size and time limits only: `pandoc` and
+`pdftotext` are not sandboxed, so keep untrusted documents out of sources.
 
 Search uses SQLite FTS5 with Unicode diacritic handling and BM25 ranking. If
 SQLite lacks FTS5 when the index is created, it uses a case- and
@@ -63,7 +105,7 @@ runtime makes no model calls.
 
 ```sh
 python scripts/workspace.py kag transcribe status
-python scripts/workspace.py kag transcribe next --scope-id STAT363 --limit 10
+python scripts/workspace.py kag transcribe next --scope-id PHYS101 --limit 10
 python scripts/workspace.py kag transcribe submit transcripts.json --engine NAME
 python scripts/workspace.py kag transcribe verify PAGE_KEY
 python scripts/workspace.py kag transcribe require "lectures/handwritten-*.pdf"
