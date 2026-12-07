@@ -605,6 +605,48 @@ class ReplacedFolderTests(SafetyCase):  # I1
             self.assertFalse(store.same_identity("5:99", "5:100"))
 
 
+class FirstRunAfterUpgradeTests(SafetyCase):
+    def forget_identity(self):  # what an index written by 1.4.0 looks like
+        with closing(sqlite3.connect(self.kag)) as db, db:
+            db.execute("UPDATE source SET identity = NULL")
+
+    def test_an_edited_course_is_still_its_own_folder(self):
+        self.run_sync()
+        self.forget_identity()
+        for path in sorted(self.course.glob("*.md")):
+            path.write_text("Entirely rewritten notes about torque and rotation.", encoding="utf-8")
+        report = self.run_sync()
+        self.assertIsNone(self.item(report, "folder_replaced"))
+        self.assertTrue(self.found("torque"))
+
+    def test_a_different_course_is_still_refused(self):
+        self.run_sync()
+        self.forget_identity()
+        self.wipe(self.course)
+        for name in ("a.md", "b.md", "c.md"):
+            self.write(self.course / name, "counterpoint")
+        self.assertIsNotNone(self.item(self.run_sync(), "folder_replaced"))
+        self.assertFalse(self.found("counterpoint"))
+
+    def test_a_file_that_could_not_be_read_is_tried_again(self):
+        self.run_sync()
+        locked = self.write(self.course / "locked.md", "A lecture about gyroscopes.")
+        real = store._open_regular
+
+        def busy(path, info):
+            if path.name == "locked.md":
+                raise PermissionError("in use by another program")
+            return real(path, info)
+
+        with patch.object(store, "_open_regular", side_effect=busy):
+            self.assertIsNotNone(self.item(self.run_sync(), "unreadable_files"))
+            report = self.run_sync()
+            self.assertEqual((report["status"], report["still_open"]), ("clean", {"unreadable_files": 1}))
+        self.run_sync()
+        self.assertEqual(self.found("gyroscopes"), [str(locked.parent)])
+        self.assertNotIn("still_open", self.run_sync())
+
+
 class AcceptanceTests(SafetyCase):  # I2 and I3
     def test_urgent_items_cannot_be_accepted(self):
         self.run_sync()

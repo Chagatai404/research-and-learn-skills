@@ -273,6 +273,19 @@ def content_match(known, folder):
                for relative, expected in sizes.items()) / len(sizes)
 
 
+def _plausible(known, root, recorded):
+    """Whether a folder at the attached path is the attached one, judged by the files in it.
+
+    An index from 1.4.0 recorded no folder identity, so its first check only asks for one known
+    file, or for half of the known paths after edits. Later checks are strict.
+    """
+    if content_match(known, root) >= 0.5:
+        return True
+    names = {relative for relative, _ in known}
+    return not recorded and (has_known_file(known, root)
+                             or 2 * sum((root / relative).is_file() for relative in names) >= len(names))
+
+
 def _source_files(db, source_id):
     rows = db.execute("SELECT * FROM document WHERE source = ?", (source_id,))
     return _known_files(rows, (datetime.now(timezone.utc) - RETENTION).isoformat())
@@ -556,7 +569,8 @@ def _index_file(db, source_id, file, relpath, suffix, old, tools, counts, dry_ru
         info = file.lstat()
         if paths.is_link(info) or not stat.S_ISREG(info.st_mode):
             return False
-        if same_extractor and not old["missing_since"] and not rehash and _unchanged_stamp(old, info):
+        unread = old and old["status"] == "error" and old["sha256"] is None  # could not be read: try again
+        if same_extractor and not old["missing_since"] and not rehash and not unread and _unchanged_stamp(old, info):
             counts["unchanged"] += 1
             _record_status(counts, old["status"])
             return True
@@ -588,7 +602,11 @@ def _index_file(db, source_id, file, relpath, suffix, old, tools, counts, dry_ru
         result = extract.Extraction("error", format_name, error=str(exc))
         same = False
     old = old if old and not old["missing_since"] else None
-    if same:
+    if (old and old["status"] == "error" and result and result.status == "error" and old["error"] == result.error
+            and info and _unchanged_stamp(old, info)):
+        counts["unchanged"] += 1  # the same failure again is not a change
+        _record_status(counts, "error")
+    elif same:
         counts["unchanged"] += 1
         _record_status(counts, old["status"])
         if not dry_run:
@@ -767,7 +785,7 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False,
                         continue
                     if known and (same_identity(identity, entry.get("previous_owner"))
                                   or any(same_identity(identity, other.get("identity")) for other in sources
-                                         if other["id"] != entry["id"]) or content_match(known, root) < 0.5):
+                                         if other["id"] != entry["id"]) or not _plausible(known, root, entry.get("identity"))):
                         report["replaced"].append(place)
                         continue
                 found, changes, unreadable, protected, conflicts = _read_source(
