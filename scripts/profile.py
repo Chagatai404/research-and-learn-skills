@@ -1,6 +1,6 @@
 """Portable learner evidence and prerequisite routing. Run with --help."""
 import argparse
-
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -146,9 +146,11 @@ def mark_help(db,key,help_level):
 
 
 def assess(db, key, response, verdict, assistance, mode, rationale, revision=0, when=None):
-    prompt = db.execute("SELECT response,help FROM prompt WHERE id=?", (key,)).fetchone()
+    prompt = db.execute("SELECT response,help,answered FROM prompt WHERE id=?", (key,)).fetchone()
     if not prompt:
         raise ValueError("unknown attempt")
+    if prompt["answered"] and not db.execute("SELECT 1 FROM grade WHERE id=?", (key,)).fetchone():
+        raise ValueError("attempt was abandoned; open a new attempt instead")
     if prompt["help"] == "revealed" and assistance != "revealed" or prompt["help"] == "hinted" and assistance not in ("hinted","revealed"):
         raise ValueError(f"recorded assistance was {prompt['help']}; include it in the grade")
     old = db.execute("SELECT revision,verdict,assistance,mode,rationale FROM grade WHERE id=? ORDER BY revision DESC LIMIT 1", (key,)).fetchone()
@@ -212,7 +214,8 @@ def copy_profile(source, target):
     if not source.is_file():
         raise ValueError("source profile is missing")
     target.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True) as original:
+    # closing(): a sqlite3 context manager only commits; an unclosed handle locks the file on Windows.
+    with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True)) as original:
         if original.execute("PRAGMA user_version").fetchone()[0] not in (1,2):
             raise ValueError("unsupported source")
         if original.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -259,7 +262,11 @@ def run(db, cmd, args):
     elif cmd == "alias":
         alias(db, resolve(db,args.id), args.name)
     elif cmd == "merge":
-        merge(db,resolve(db,args.source),resolve(db,args.target))
+        source, target = resolve(db,args.source),resolve(db,args.target)
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+        from runtime.knowledge.store import check_legacy_merge
+        check_legacy_merge(db,source,target)
+        merge(db,source,target)
     elif cmd == "require":
         target, prereq = resolve(db,args.target), resolve(db,args.prereq)
         if target == prereq or target in ancestors(db, prereq):

@@ -1,0 +1,5 @@
+[
+  {"question": "How does the Hadamard gate work?", "scope_id": "DEMO", "relevant": ["gates.md"]},
+  {"question": "What is the Walsh transform doing to one wire?", "scope_id": "DEMO", "relevant": ["walsh.md"]},
+  {"question": "Explain the qubit state", "scope_id": "DEMO", "relevant": ["qubit.md"]}
+]

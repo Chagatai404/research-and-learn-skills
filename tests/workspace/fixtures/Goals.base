@@ -1,0 +1,34 @@
+filters:
+  and:
+    - file.ext == "md"
+    - file.inFolder("Research and Learn")
+    - note.rl_managed == true
+    - '!file.path.endsWith(".rl-conflict.md")'
+    - '["goal"].contains(note.rl_kind)'
+views:
+  - type: table
+    name: Active goals
+    filters: note.rl_state == "active"
+    order:
+      - file.name
+      - rl_state
+      - rl_summary
+      - rl_updated
+    sort:
+      - property: rl_updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+  - type: table
+    name: Goal history
+    filters: note.rl_state != "active"
+    order:
+      - file.name
+      - rl_state
+      - rl_summary
+      - rl_updated
+    sort:
+      - property: rl_updated
+        direction: DESC
+      - property: file.name
+        direction: ASC

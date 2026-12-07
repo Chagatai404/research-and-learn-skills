@@ -1,0 +1,40 @@
+filters:
+  and:
+    - file.ext == "md"
+    - file.inFolder("Research and Learn")
+    - note.rl_managed == true
+    - '!file.path.endsWith(".rl-conflict.md")'
+    - '["research_project", "research_task", "evidence"].contains(note.rl_kind)'
+views:
+  - type: table
+    name: Open work
+    filters: '!["accepted","rejected","inconclusive","closed","decided","cancelled"].contains(note.rl_state)'
+    order:
+      - file.name
+      - rl_kind
+      - rl_state
+      - rl_goal
+      - rl_summary
+      - rl_updated
+      - file.links
+    sort:
+      - property: rl_updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+  - type: table
+    name: Outcomes
+    filters: '["accepted","rejected","inconclusive","closed","decided","cancelled"].contains(note.rl_state)'
+    order:
+      - file.name
+      - rl_kind
+      - rl_state
+      - rl_goal
+      - rl_summary
+      - rl_updated
+      - file.links
+    sort:
+      - property: rl_updated
+        direction: DESC
+      - property: file.name
+        direction: ASC

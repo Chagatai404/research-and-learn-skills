@@ -1,0 +1,11 @@
+{
+  "version": "policy-v1",
+  "weights": {"goal": 0.40, "unblock": 0.25, "diagnostic": 0.20, "retention": 0.10, "reuse": 0.05},
+  "default_minutes": {
+    "resume": 5, "diagnose": 5, "teach": 20, "practice": 15, "transfer": 20, "retrieve": 5,
+    "retrieve_source": 5, "clarify": 5, "research_task": 60, "audit": 20, "approve": 2,
+    "defer": 1, "finish": 1
+  },
+  "diagnostic_cap": 3,
+  "stale_days_default": 30
+}

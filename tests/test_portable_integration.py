@@ -41,7 +41,7 @@ class IntegrationTests(unittest.TestCase):
                 self.assertIn(kind + "_" + skill["id"], load(REF / schema)["$defs"])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ("skills", "references", "local", "docs", "scripts", ".codex-plugin", ".claude-plugin"):
+            for name in ("skills", "references", "local", "docs", "scripts", "runtime", "templates", ".codex-plugin", ".claude-plugin"):
                 shutil.copytree(ROOT / name, root / name)
             shutil.copy2(ROOT / "LICENSE", root / "LICENSE")
             with patch.object(build, "ROOT", root):
