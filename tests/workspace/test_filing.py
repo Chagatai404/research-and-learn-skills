@@ -242,7 +242,7 @@ class PlaceTests(Vault):
                  "00 Inbox/Prefixed.md": ("# Ilimni: launch\n", f"{ILIMNI}/Notes"),
                  "00 Inbox/Linked.md": (f'---\ncourse: "[[{COURSE}/QC101 Kuantum Çalışmaları]]"\ntype: lecture\n---\n',
                                         f"{COURSE}/Lectures"),
-                 "00 Inbox/2026-12-07.md": ("Diary\n", "05 Daily"),
+                 "00 Inbox/2026-01-07.md": ("Diary\n", "05 Daily"),
                  "00 Inbox/Karar.md": ("---\ntype: decision\n---\nText\n", "04 Decisions"),
                  "00 Inbox/Arxiv.md": ("---\ntype: paper\n---\nText\n", "03 Sources/Papers"),
                  "00 Inbox/Kavram.md": ("---\ntype: concept\ndomain: İstatistik # annotation\n---\n",
@@ -582,7 +582,7 @@ class ReturnedTests(Vault):
         self.file_one("00 Inbox/QC101 lecture 1.md", "")
         self.file_one("00 Inbox/MATH120 lecture 1.md", "")
         self.file_one("00 Inbox/QC101 week 2.md", template)
-        self.file_one("00 Inbox/2026-12-07.md", template)
+        self.file_one("00 Inbox/2026-01-07.md", template)
 
 
 class UndoTests(Vault):
