@@ -1,5 +1,6 @@
 """Sync follows what a user does to folders and notes, without a model and without touching their files."""
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -7,15 +8,28 @@ import sys
 import tempfile
 import unicodedata
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from runtime.kag import store, sync, transcribe  # noqa: E402
+from runtime.kag import extract, retrieve, store, sync, transcribe  # noqa: E402
+
+
+def patch_scandir(folder):
+    scandir = os.scandir
+
+    def read(path):
+        if Path(path) == folder:
+            raise PermissionError(str(path))
+        return scandir(path)
+
+    return patch.object(os, "scandir", side_effect=read)
 
 
 class SyncCase(unittest.TestCase):
@@ -80,9 +94,10 @@ class SyncTests(SyncCase):
 
     def test_a_new_folder_that_reuses_the_number_of_a_deleted_one_is_not_followed(self):
         self.run_sync()
-        shutil.rmtree(self.course)
+        self.course.rename(self.base / "desk" / ".displaced")
         other = self.base / "desk" / "Holiday"
-        self.write(other / "packing.md", "socks")
+        self.write(other / "week00.md", "socks")
+        self.write(other / "week01.md", "sandals")
         with closing(sqlite3.connect(self.kag)) as db, db:
             db.execute("UPDATE source SET identity = ? WHERE id = ?", (store.folder_identity(other), self.source))
         report = self.run_sync()
@@ -90,6 +105,8 @@ class SyncTests(SyncCase):
         self.assertIsNotNone(self.item(report, "folder_missing"))
         self.assertTrue(self.found("momentum"))
         self.assertFalse(self.found("socks"))
+        with self.assertRaisesRegex(ValueError, "Only 0%"):
+            store.relocate_source(self.kag, str(self.source), other)
 
     def test_missing_folder_keeps_its_index_until_the_user_decides(self):
         self.run_sync()
@@ -103,11 +120,20 @@ class SyncTests(SyncCase):
         self.assertIsNone(self.item(self.run_sync(), "folder_missing"))
         self.assertFalse(self.found("momentum"))
 
+    def test_an_absent_drive_keeps_its_rows_without_searching_for_moves(self):
+        self.run_sync()
+        self.course.rename(self.base / "desk" / ".offline")
+        exists = Path.exists
+        with patch.object(Path, "exists", lambda path: path != Path(self.course.anchor) and exists(path)), patch.object(
+                sync, "_folders", side_effect=AssertionError("Do not search for an offline source")):
+            self.assertIsNotNone(self.item(self.run_sync(), "folder_missing"))
+        self.assertTrue(self.found("momentum"))
+
     def test_a_copy_is_only_suggested_and_relocate_checks_the_content(self):
         self.run_sync()
         copy = self.base / "desk" / "Copy"
         shutil.copytree(self.course, copy)
-        shutil.rmtree(self.course)
+        self.course.rename(self.base / "desk" / ".original")
         with patch.object(store, "folder_identity", side_effect=lambda path: str(path) if Path(path).is_dir() else None):
             report = self.run_sync()
         self.assertIn(str(copy), self.item(report, "folder_missing")["detail"])
@@ -132,17 +158,21 @@ class SyncTests(SyncCase):
         self.assertTrue(self.found("torque"))
         self.assertEqual(self.run_sync()["status"], "clean")
 
-    def test_mass_deletion_is_held_until_confirmed(self):
+    def test_mass_deletion_is_informational_and_only_changes_search(self):
         self.run_sync()
         for number in range(11):
             (self.course / f"week{number:02}.md").unlink()
-        item = self.item(self.run_sync(), "many_files_gone")
-        self.assertIn("11 of 12 files", item["detail"])
-        self.assertEqual(item["names"][-1], "and 6 more")
-        self.assertEqual(len(store.ask(self.kag, "momentum", limit=20)["passages"]), 12)
-        report = self.run_sync(confirm_removals=[str(self.source)])
-        self.assertIsNone(self.item(report, "many_files_gone"))
+        report = self.run_sync()
+        self.assertEqual(report["status"], "changed")
+        changes = report["changes"]["phys101"]
+        self.assertIn("11 of 12 files", changes["many_files_gone"][0])
+        self.assertEqual(changes["removed"][-1], "and 6 more")
         self.assertEqual(len(store.ask(self.kag, "momentum", limit=20)["passages"]), 1)
+        self.assertEqual(len(retrieve.retrieve(self.kag, "momentum")["passages"]), 1)
+        self.assertEqual(sum(store.status(self.kag)["documents"].values()), 3)
+        with store.connect(self.kag) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM document WHERE missing_since IS NOT NULL").fetchone()[0], 11)
+        self.assertEqual(self.run_sync()["status"], "clean")
 
     def test_transcripts_survive_moving_and_reattaching_a_folder(self):
         self.run_sync()
@@ -175,7 +205,7 @@ class SyncTests(SyncCase):
 
     def test_vault_changes_made_by_hand_are_noticed(self):
         self.run_sync()
-        self.write(self.vault / "quick idea.md", "loose")
+        self.write(self.vault / "quick idea.md", "kept in the root")
         self.write(self.vault / "FineNotes inbox" / "Page.notebook.md", "ink")
         self.write(self.vault / "00 Inbox" / "new.md", "from Ctrl+N")
         self.write(self.vault / "FineNotes inbox" / "Pages" / "x" / "p1.tablet.md", "sidecar")
@@ -185,7 +215,7 @@ class SyncTests(SyncCase):
         (self.note / "Lectures" / "week one.md").rename(self.note / "Lectures" / "inertia.md")
         report = self.run_sync()
         self.assertEqual(self.item(report, "unfiled_notes")["names"],
-                         ["00 Inbox/new.md", "FineNotes inbox/Page.notebook.md", "quick idea.md"])
+                         ["00 Inbox/new.md", "FineNotes inbox/Page.notebook.md"])
         self.assertEqual(self.item(report, "vault_folder_not_attached")["names"], ["CHEM101 Chemistry"])
         self.assertEqual(self.item(report, "vault_areas_not_indexed")["names"], ["04 Decisions"])
         self.assertEqual(len(self.item(report, "sync_conflicts")["names"]), 1)
@@ -208,27 +238,27 @@ class SyncTests(SyncCase):
         self.assertEqual(self.item(report, "no_vault_folder")["names"], ["app"])
 
     def test_accepted_items_stay_quiet_until_something_new_joins(self):
-        self.write(self.vault / "idea.md", "kept here on purpose")
+        self.write(self.vault / "00 Inbox" / "idea.md", "kept here on purpose")
         item = self.item(self.run_sync(), "unfiled_notes")
         self.assertEqual(self.run_sync(accept=[item["id"]])["status"], "clean")
         self.assertEqual(self.run_sync()["status"], "clean")
-        self.write(self.vault / "second.md", "new")
-        self.assertEqual(self.item(self.run_sync(), "unfiled_notes")["names"], ["second.md"])
+        self.write(self.vault / "00 Inbox" / "second.md", "new")
+        self.assertEqual(self.item(self.run_sync(), "unfiled_notes")["names"], ["00 Inbox/second.md"])
         with self.assertRaisesRegex(ValueError, "No open item"):
             self.run_sync(accept=["ffffffff"])
 
     def test_open_items_are_described_once_and_then_only_counted(self):
-        self.write(self.vault / "idea.md", "loose")
-        self.assertEqual(self.run_sync(dry_run=True)["attention"][0]["names"], ["idea.md"])
-        self.assertEqual(self.run_sync()["attention"][0]["names"], ["idea.md"])
+        self.write(self.vault / "00 Inbox" / "idea.md", "loose")
+        self.assertEqual(self.run_sync(dry_run=True)["attention"][0]["names"], ["00 Inbox/idea.md"])
+        self.assertEqual(self.run_sync()["attention"][0]["names"], ["00 Inbox/idea.md"])
         report = self.run_sync()
         self.assertEqual((report["status"], report["still_open"]), ("clean", {"unfiled_notes": 1}))
         self.assertNotIn("attention", report)
-        self.assertEqual(self.item(self.run_sync(everything=True), "unfiled_notes")["names"], ["idea.md"])
-        (self.vault / "idea.md").unlink()
+        self.assertEqual(self.item(self.run_sync(everything=True), "unfiled_notes")["names"], ["00 Inbox/idea.md"])
+        (self.vault / "00 Inbox" / "idea.md").unlink()
         self.assertNotIn("still_open", self.run_sync())
-        self.write(self.vault / "idea.md", "it is back")
-        self.assertEqual(self.item(self.run_sync(), "unfiled_notes")["names"], ["idea.md"])
+        self.write(self.vault / "00 Inbox" / "idea.md", "it is back")
+        self.assertEqual(self.item(self.run_sync(), "unfiled_notes")["names"], ["00 Inbox/idea.md"])
 
     def test_lock_and_partial_files_are_ignored(self):
         self.run_sync()
@@ -289,16 +319,23 @@ class FollowedMoveTests(SafetyCase):  # B1
         self.assertEqual(len(self.rows()), 40)
         self.assertEqual(self.run_sync()["status"], "clean")
 
-    def test_relocate_accepts_the_same_folder_whatever_is_inside_and_names_the_force_command(self):
+    def test_relocation_without_any_known_files_requires_force(self):
         self.run_sync()
         place = self.base / "desk" / "Physics"
         self.course.rename(place)
-        self.wipe(place)
+        for file in place.glob("*.md"):
+            file.rename(file.with_name(f"renamed-{file.name}"))
+        self.assertIsNotNone(self.item(self.run_sync(), "folder_missing"))
         wrong = self.base / "desk" / "Other"
         self.write(wrong / "x.md", "unrelated")
         with self.assertRaisesRegex(ValueError, "kag sources relocate .* --force"):
             store.relocate_source(self.kag, str(self.source), wrong)
-        store.relocate_source(self.kag, str(self.source), place)
+        with self.assertRaisesRegex(ValueError, "kag sources relocate .* --force"):
+            store.relocate_source(self.kag, str(self.source), place)
+        store.relocate_source(self.kag, str(self.source), place, force=True)
+        self.run_sync()
+        self.assertEqual(len(self.passages()), 12)
+        self.assertTrue(all(path.startswith("renamed-") for path in self.rows()))
 
     def test_one_failing_source_never_stops_the_others(self):
         other, other_id = self.course_of("CHEM", "titration")
@@ -336,80 +373,151 @@ class FollowedMoveTests(SafetyCase):  # B1
         self.run_sync()
         place = self.base / "desk" / "Physics"
         self.course.rename(place)
-        self.assertEqual(store.relocate_sources(self.kag, {self.source: place}), {})
-        self.assertEqual(store.relocate_sources(self.kag, {self.source: place}), {})
+        planned = Barrier(2)
+        original = store.relocate_sources
+
+        def simultaneous(*args):
+            planned.wait(timeout=10)
+            return original(*args)
+
+        with patch.object(store, "relocate_sources", side_effect=simultaneous), ThreadPoolExecutor(2) as pool:
+            reports = list(pool.map(lambda _: self.run_sync(), range(2)))
+        self.assertTrue(all(self.item(report, "source_failed") is None for report in reports))
+        self.assertEqual({passage["source"] for passage in self.passages()}, {str(place)})
+        self.assertEqual(len(self.rows()), 12)
 
 
-class HeldRemovalTests(SafetyCase):  # B2
-    def assert_held(self, report, count):
-        self.assertIn(f"{count} of ", self.item(report, "many_files_gone")["detail"])
+class MissingDocumentTests(SafetyCase):
+    def missing(self, source=None):
+        with store.connect(self.kag) as db:
+            return {row["id"]: (store._original_path(row), row["sha256"], row["missing_since"])
+                    for row in db.execute("SELECT * FROM document WHERE source = ? AND missing_since IS NOT NULL",
+                                          (source or self.source,))}
 
-    def test_new_files_never_release_a_held_removal(self):
-        folder, source = self.course_of("SMALL", "entropy", files=5)
+    def test_new_files_never_discard_missing_documents(self):
+        for size, additions in ((5, 1), (12, 36)):
+            with self.subTest(size=size):
+                folder, source = self.course_of(f"Small{size}", "entropy", files=size)
+                self.run_sync()
+                self.wipe(folder)
+                report = self.run_sync()
+                self.assertIn(f"{size} of {size}", report["changes"][f"small{size}"]["many_files_gone"][0])
+                missing = self.missing(source)
+                for number in range(additions):
+                    self.write(folder / f"new{number:02}.txt", f"Fresh topic {number}.")
+                for _ in range(2):
+                    self.run_sync()
+                    self.assertEqual(self.missing(source), missing)
+                self.assertFalse(self.passages("entropy", f"small{size}"))
+                self.assertEqual(len(self.rows(source)), size + additions)
+
+    def test_files_return_in_their_own_rows_without_extraction(self):
+        self.run_sync()
+        path = self.course / "week01.md"
+        restored = self.course / "New folder" / "one.txt"
+        content = path.read_text(encoding="utf-8")
+        path.unlink()
+        self.run_sync()
+        old_id = next(iter(self.missing()))
+        self.write(path, "Different document occupying the same path.")
+        self.run_sync()
+        self.assertIn(old_id, self.missing())
+        self.write(restored, content)
+        with patch.object(extract, "extract", side_effect=AssertionError("did not need extraction")):
+            report = self.run_sync()
+        self.assertEqual(report["changes"]["phys101"]["moved"], ["week01.md -> New folder/one.txt"])
+        self.assertEqual(self.missing(), {})
+        with store.connect(self.kag) as db:
+            self.assertEqual(db.execute("SELECT relpath FROM document WHERE id = ?", (old_id,)).fetchone()[0],
+                             "New folder/one.txt")
+        self.assertEqual(self.passages("occupying")[0]["locator"], "week01.md")
+
+    def test_unreadable_subfolder_and_offline_source_preserve_missing_rows_until_readable(self):
+        folder = self.course / "closed"
+        folder.mkdir()
+        for number in range(11):
+            (self.course / f"week{number:02}.md").rename(folder / f"week{number:02}.md")
         self.run_sync()
         self.wipe(folder)
-        self.assert_held(self.run_sync(), 5)
-        self.write(folder / "readme.txt", "unrelated")
-        for _ in range(3):
-            self.assert_held(self.run_sync(), 5)
-        self.assertEqual(len(self.rows(source)), 6)
-
-    def test_many_new_files_never_release_a_held_removal(self):
         self.run_sync()
-        self.wipe(self.course)
-        self.run_sync()
-        for number in range(36):
-            self.write(self.course / f"new{number:02}.md", f"Fresh topic {number}.")
-        self.run_sync()
-        self.assert_held(self.run_sync(), 12)
-        self.assertEqual(len(self.rows()), 48)
-        self.assertEqual(store.ingest(self.kag)["removed"], 0)
-
-    def test_nothing_else_is_dropped_while_a_removal_is_held(self):
-        self.run_sync()
-        for number in range(11):
-            (self.course / f"week{number:02}.md").unlink()
-        self.run_sync()
-        for number in range(36):
-            self.write(self.course / f"new{number:02}.md", f"Fresh topic {number}.")
-        self.run_sync()
+        with store.connect(self.kag, write=True) as db:
+            db.execute("UPDATE document SET missing_since = '2000-01-01' WHERE missing_since IS NOT NULL")
         (self.course / "week11.md").unlink()
-        self.assert_held(self.run_sync(), 12)
+        with patch_scandir(folder):
+            report = self.run_sync()
+        self.assertEqual(self.item(report, "unreadable_folders")["names"], [str(folder)])
+        self.assertEqual(len(self.missing()), 12)
+        offline = self.base / "desk" / ".offline"
+        self.course.rename(offline)
+        self.assertIsNotNone(self.item(self.run_sync(), "folder_missing"))
+        self.assertEqual(len(self.missing()), 12)
+        offline.rename(self.course)
+        self.run_sync()
+        self.assertEqual(len(self.missing()), 1)
 
-    def test_a_held_file_that_returns_is_released(self):
+    def test_unreadable_root_keeps_rows_and_other_sources_refresh(self):
+        other, _ = self.course_of("CHEM", "entropy")
         self.run_sync()
-        saved = {file.name: file.read_text(encoding="utf-8") for file in self.course.glob("*.md")}
-        self.wipe(self.course)
-        self.run_sync()
-        for name, text in saved.items():
-            self.write(self.course / name, text)
-        self.assertIsNone(self.item(self.run_sync(), "many_files_gone"))
         (self.course / "week01.md").unlink()
-        self.assertEqual(self.run_sync()["changes"]["phys101"], {"removed": ["week01.md"]})
+        self.write(other / "more.md", "Enthalpy")
+        with patch_scandir(self.course):
+            report = self.run_sync()
+        self.assertEqual(self.item(report, "unreadable_folders")["names"], [str(self.course)])
+        self.assertEqual(len(self.passages("momentum")), 12)
+        self.assertTrue(self.passages("enthalpy"))
+        self.assertFalse(self.missing())
 
-    def test_a_pdf_rule_does_not_drop_held_rows(self):
+    def test_optional_corrupt_profile_does_not_suppress_a_report(self):
+        profile = self.write(self.base / "state" / "profile.sqlite3", "not a database")
+        self.run_sync()
+        self.wipe(self.course)
+        self.write(self.course / "readme.txt", "unrelated")
+        report = self.run_sync(profile_db=profile, everything=True)
+        self.assertEqual(len(report["changes"]["phys101"]["removed"]), 12)
+        self.assertIsNotNone(self.item(report, "profile_unreadable"))
+        self.assertEqual(len(self.missing()), 12)
+        self.assertTrue(self.passages("unrelated"))
+        self.assertIsNotNone(self.item(self.run_sync(profile_db=profile), "profile_unreadable"))
+
+    def test_zero_file_number_still_indexes_a_folder(self):
+        with patch.object(store, "folder_identity", return_value=None):
+            report = self.run_sync()
+            self.assertIsNone(self.item(report, "folder_missing"))
+            self.assertTrue(self.passages())
+            self.assertEqual(self.run_sync()["status"], "clean")
+
+    def test_cross_source_move_or_copy_retains_original_rows(self):
+        for size, copies in ((5, 1), (12, 12)):
+            with self.subTest(size=size):
+                origin, source = self.course_of(f"A{size}", f"origin{size}", files=size)
+                target, _ = self.course_of(f"B{size}", "other", files=1)
+                self.run_sync()
+                for file in list(origin.iterdir())[:copies]:
+                    shutil.copy2(file, target / f"copied-{file.name}")
+                self.wipe(origin)
+                report = self.run_sync(everything=True)
+                self.assertEqual(len(report["changes"][f"a{size}"]["removed"]), size)
+                self.assertEqual(len(self.missing(source)), size)
+                self.assertFalse(self.passages(f"origin{size}", f"a{size}"))
+                self.assertTrue(self.passages(f"origin{size}", f"b{size}"))
+
+    def test_pdf_rule_does_not_remove_or_purge_missing_rows(self):
         folder = self.base / "desk" / "SCANS"
-        for number in range(4):
+        for number in range(12):
             self.write(folder / f"p{number}.pdf", f"not really a pdf {number}")
         source = store.add_source(self.kag, folder, "course", "scans")["id"]
         self.run_sync()
+        self.wipe(folder)
         for file in folder.glob("*.pdf"):
             file.unlink()
         self.run_sync()
+        self.assertEqual(len(self.missing(source)), 12)
+        with store.connect(self.kag, write=True) as db:
+            db.execute("UPDATE document SET missing_since = '2000-01-01' WHERE source = ?", (source,))
         transcribe.override(self.kag, "*.pdf", "require")
-        self.assertEqual(len(self.rows(source)), 4)
-
-    def test_confirmation_takes_a_source_id_or_an_unambiguous_scope_id(self):
+        self.assertEqual(len(self.rows(source)), 12)
         self.run_sync()
-        with self.assertRaisesRegex(ValueError, "No source or scope"):
-            self.run_sync(confirm_removals=["99"])
-        with self.assertRaisesRegex(ValueError, "source ID"):
-            self.run_sync(confirm_removals=["phys101"])  # two folders, nothing held
-        self.wipe(self.course)
-        report = self.run_sync()
-        self.assertIn(f"sync --confirm-removals {self.source}", self.item(report, "many_files_gone")["action"])
-        self.assertIsNone(self.item(self.run_sync(confirm_removals=["phys101"]), "many_files_gone"))
-        self.assertEqual(self.rows(), [])
+        self.assertEqual(len(self.rows(source)), 0)
 
 
 class ReplacedFolderTests(SafetyCase):  # I1
@@ -443,27 +551,53 @@ class ReplacedFolderTests(SafetyCase):  # I1
         self.assertEqual(len(self.rows()), 12)
         self.assertEqual({p["source"] for p in self.passages("momentum")}, {str(old)})
 
-    def test_a_recreated_folder_is_the_same_source_and_the_hold_applies(self):
+    def test_a_distant_replacement_is_rejected_until_explicitly_attached(self):
         self.run_sync()
-        shutil.rmtree(self.course)
+        distant = self.base / "desk" / "archive" / "2025" / "fall" / "classes" / "PHYS"
+        distant.parent.mkdir(parents=True)
+        self.course.rename(distant)
         self.course.mkdir()
-        self.assertIsNotNone(self.item(self.run_sync(), "many_files_gone"))
-        self.write(self.course / "week00.md", "Lecture 0 about momentum and energy.")
-        self.assertIn("11 of 12", self.item(self.run_sync(), "many_files_gone")["detail"])
-        self.assertEqual(len(self.rows()), 12)
+        self.assertIsNotNone(self.item(self.run_sync(), "folder_replaced"))
+        for number in range(12):
+            self.write(self.course / f"week{number:02}.md", f"Counterpoint {number}.")
+        self.assertEqual(store.ingest(self.kag)["replaced"][0]["source"], self.source)
+        item = self.item(self.run_sync(), "folder_replaced")
+        self.assertIn(f'relocate {self.source} "{self.course}" --force', item["action"])
+        self.assertTrue(self.passages("momentum", "phys101"))
+        self.assertFalse(self.passages("counterpoint", "phys101"))
+        store.relocate_source(self.kag, str(self.source), self.course, force=True)
+        self.assertIsNone(self.item(self.run_sync(), "folder_replaced"))
+        self.assertTrue(self.passages("counterpoint", "phys101"))
 
-    def test_a_folder_that_took_another_ones_place_is_not_read_under_its_course(self):
+    def test_a_recreated_folder_with_half_the_known_paths_and_sizes_is_read(self):
+        self.run_sync()
+        (self.course / "week00.md").unlink()
+        self.run_sync()
+        old = self.base / "desk" / ".old"
+        self.course.rename(old)
+        self.course.mkdir()
+        self.write(self.course / "week00.md", "Lecture 0 about momentum and energy.")
+        for number in range(1, 6):
+            name = f"week{number:02}.md"
+            shutil.copy2(old / name, self.course / name)
+        self.write(self.course / "new.md", "Restored backup.")
+        self.assertIsNone(self.item(self.run_sync(), "folder_replaced"))
+        self.assertTrue(self.passages("restored", "phys101"))
+
+    def test_a_known_foreign_folder_stays_foreign_after_removing_its_source(self):
         first, first_id = self.course_of("AAA", "alpha")
         second, second_id = self.course_of("BBB", "bravo")
         self.run_sync()
-        shutil.move(second, self.base / "desk" / ".gone")  # out of reach, as if deleted
+        second.rename(self.base / "desk" / ".stored-B")
         first.rename(second)
         report = self.run_sync()
-        self.assertIn(f"kag sources remove {second_id}", self.item(report, "folder_taken")["action"])
+        self.assertIn(f"kag sources remove {second_id}", self.item(report, "folder_replaced")["action"])
         self.assertEqual(self.passages("alpha", "bbb"), [])
         self.assertTrue(self.passages("bravo", "bbb"))
-        store.remove_source(self.kag, str(second_id))
-        self.assertEqual(self.run_sync()["followed_moves"], [f"{first} -> {second}"])
+        store.remove_source(self.kag, str(first_id))
+        self.assertIsNotNone(self.item(self.run_sync(), "folder_replaced"))
+        self.assertFalse(self.passages("alpha", "bbb"))
+        self.assertTrue(self.passages("bravo", "bbb"))
 
     def test_identities_written_by_another_python_still_match_on_windows(self):
         with patch.object(store.os, "name", "nt"):
@@ -474,36 +608,51 @@ class ReplacedFolderTests(SafetyCase):  # I1
 class AcceptanceTests(SafetyCase):  # I2 and I3
     def test_urgent_items_cannot_be_accepted(self):
         self.run_sync()
-        self.wipe(self.course)
-        item = self.item(self.run_sync(), "many_files_gone")
-        with self.assertRaisesRegex(ValueError, "sync --confirm-removals"):
-            self.run_sync(accept=[item["id"]])
-        with store.connect(self.kag, write=True) as db:  # muted by the previous build
-            db.executemany("INSERT INTO sync_accepted VALUES (?, ?, 'then')",
-                           [(item["id"], member) for member in self.rows()])
-        self.assertIsNotNone(self.item(self.run_sync(), "many_files_gone"))
-        shutil.rmtree(self.course)
+        offline = self.base / "desk" / ".offline"
+        self.course.rename(offline)
         missing = self.item(self.run_sync(), "folder_missing")
         with self.assertRaisesRegex(ValueError, "kag sources relocate"):
             self.run_sync(accept=[missing["id"]])
+        offline.rename(self.course)
+        self.assertIsNone(self.item(self.run_sync(), "folder_missing"))
+        self.course.rename(offline)
+        self.assertIsNotNone(self.item(self.run_sync(), "folder_missing"))
 
     def test_all_lists_every_name_and_accept_counts_them(self):
         for number in range(9):
-            self.write(self.vault / f"idea{number}.md", "loose")
+            self.write(self.vault / "00 Inbox" / f"idea{number}.md", "loose")
         item = self.item(self.run_sync(), "unfiled_notes")
         self.assertEqual(item["names"][-1], "and 4 more")
-        self.assertEqual(len(self.item(self.run_sync(everything=True), "unfiled_notes")["names"]), 9)
+        report = self.run_sync(accept=[item["id"]])
+        self.assertEqual(report["accepted"], {item["id"]: 5})
+        self.assertEqual(report["accept_remaining"], {item["id"]: 4})
+        self.assertEqual(len(self.item(report, "unfiled_notes")["names"]), 4)
+        self.assertEqual(len(self.item(self.run_sync(everything=True), "unfiled_notes")["names"]), 4)
         report = self.run_sync(accept=[item["id"]])
         self.assertEqual(report["accepted"], {item["id"]: 9})
         self.assertNotIn("still_open", report)
 
+    def test_broken_links_show_each_name_before_it_can_be_accepted(self):
+        for number in range(9):
+            self.write(self.vault / "targets" / f"target{number}.md", "resolved")
+        self.write(self.vault / "Home.md", "\n".join(f"[[target{number}]]" for number in range(9)))
+        self.run_sync()
+        self.wipe(self.vault / "targets")
+        item = self.item(self.run_sync(), "broken_links")
+        self.assertEqual(item["names"][-1], "and 4 more")
+        report = self.run_sync(accept=[item["id"]], everything=True)
+        self.assertEqual(report["accepted"], {item["id"]: 5})
+        self.assertEqual(report["accept_remaining"], {item["id"]: 4})
+        self.assertEqual(len(self.item(report, "broken_links")["names"]), 4)
+
     def test_items_cut_by_the_limit_are_not_counted_as_reported(self):
         folders = [self.course_of(f"C{number:02}", "topic", files=1)[0] for number in range(13)]
-        self.write(self.vault / "idea.md", "loose")
+        self.write(self.vault / "00 Inbox" / "idea.md", "loose")
         self.run_sync()
         for folder in folders:
             shutil.rmtree(folder)
-        (self.vault / "second.md").write_text("new", encoding="utf-8")
+        self.write(self.course / "note.sync-conflict-20260101.md", "conflicting external copy")
+        (self.vault / "00 Inbox" / "second.md").write_text("new", encoding="utf-8")
         first = self.run_sync()
         self.assertEqual(len(first["attention"]), sync.MAX_ITEMS)
         everything = self.run_sync(everything=True, dry_run=True)
@@ -512,7 +661,9 @@ class AcceptanceTests(SafetyCase):  # I2 and I3
         second = self.run_sync()
         seen = {name for report in (first, second) for item in report["attention"] for name in item["names"]}
         self.assertTrue({str(folder) for folder in folders} <= seen)
-        self.assertIn("second.md", seen)
+        self.assertIn("00 Inbox/second.md", seen)
+        self.assertIn(str(self.course / "note.sync-conflict-20260101.md"), seen)
+        self.assertFalse(self.passages("conflicting"))
 
 
 class TrashTests(SafetyCase):  # I4
@@ -544,6 +695,37 @@ class TrashTests(SafetyCase):  # I4
 
 
 class LinkTests(SafetyCase):  # I5
+    def test_indented_code_after_a_list_item_has_no_link_history(self):
+        self.write(self.vault / "Home.md", "- A list item\n\n      [[match]]\n\t[[match]]\n    - [[actual]]")
+        (self.vault / "match.md").touch()
+        (self.vault / "actual.md").touch()
+        self.run_sync()
+        (self.vault / "match.md").unlink()
+        (self.vault / "actual.md").unlink()
+        self.assertEqual(self.item(self.run_sync(), "broken_links")["names"], ["Home.md -> actual"])
+
+    def test_unreadable_vault_suppresses_broken_links_without_forgetting_them(self):
+        folder = self.vault / "target"
+        file = self.write(folder / "Example.md", "Example")
+        self.write(self.vault / "Home.md", "[[Example]]")
+        self.run_sync()
+        with patch_scandir(folder):
+            report = self.run_sync(everything=True)
+            self.assertIsNone(self.item(report, "broken_links"))
+            self.assertEqual(self.item(report, "unreadable_folders")["names"], [str(folder)])
+        self.assertIsNone(self.item(self.run_sync(), "broken_links"))
+        file.unlink()
+        self.assertEqual(self.item(self.run_sync(), "broken_links")["names"], ["Home.md -> Example"])
+
+    def test_moving_the_linking_note_preserves_its_resolved_history(self):
+        source, target = self.vault / "Home.md", self.note / "Lectures" / "week one.md"
+        self.write(source, "[[week one]]")
+        self.run_sync()
+        source.rename(self.vault / "Renamed source.md")
+        target.rename(target.with_name("Renamed target.md"))
+        report = self.run_sync(everything=True)
+        self.assertIn("Renamed source.md -> week one", self.item(report, "broken_links")["names"])
+
     def test_only_a_link_that_worked_before_can_be_broken(self):
         note = self.note / "PHYS101 Physics.md"
         self.write(note, "[[week one]] and [[a note I will write later]]")
@@ -563,7 +745,7 @@ class LinkTests(SafetyCase):  # I5
                 "> [!note]\n> ```python\n> df[[\"b\"]]\n> ```\n\ntext\n\n    [[c]] = 1\n\n``x `[[d]]` y`` "
                 "$$\n[[e]]\n$$ and $[[f]]$ \\[[g]] <!-- [[h]] -->\n- list\n    - [[nested]]\n\n    [[in list]]\n"
                 "costs $5, see [[priced]] for $10\n> quoted [[quoted]]\n")
-        self.assertEqual(sorted(sync._links(text)), ["in list", "nested", "priced", "quoted"])
+        self.assertEqual(sorted(sync._links(text)), ["nested", "priced", "quoted"])
 
     def test_vault_folders_and_unicode_names(self):
         self.write(self.vault / "Build" / "bridge.md", "b")
@@ -606,23 +788,37 @@ class VaultTests(SafetyCase):  # I6
             self.run_sync(accept=[item["id"]])
         self.assertIsNone(self.item(self.run_sync(forget_vault=True), "vault_missing"))
 
+    def test_a_replacement_at_the_remembered_vault_path_does_not_prevent_following(self):
+        old = self.base / "Vault old"
+        self.vault.rename(old)
+        (self.vault / ".obsidian").mkdir(parents=True)
+        self.write(old / "Note.sync-conflict-20260101.md", "conflict")
+        report = self.run_sync(everything=True)
+        self.assertEqual(report["vault"], str(old))
+        self.assertEqual(self.item(report, "sync_conflicts")["names"], ["Note.sync-conflict-20260101.md"])
+
+    def test_unrelated_vault_with_reused_identity_is_not_followed(self):
+        self.vault.rename(self.base / ".original")
+        other = self.base / "Unrelated"
+        (other / ".obsidian").mkdir(parents=True)
+        self.write(other / "Home.md", "new home")
+        identity = store.folder_identity
+        old_identity = identity(self.base / ".original")
+        with patch.object(store, "folder_identity",
+                          side_effect=lambda folder: old_identity if Path(folder) == other else identity(folder)):
+            self.assertIsNotNone(self.item(self.run_sync(), "vault_missing"))
+
 
 class SearchTests(SafetyCase):
-    def test_a_search_that_found_nothing_is_not_repeated_until_the_folders_change(self):
+    def test_a_similar_folder_is_suggested_when_its_files_arrive(self):
         self.run_sync()
-        shutil.rmtree(self.course)
-        with patch.object(sync, "_looks_like", wraps=sync._looks_like) as looked:
-            self.run_sync()
-            first = looked.call_count
-            self.assertGreater(first, 0)
-            self.run_sync()
-            self.assertEqual(looked.call_count, first)
-            copy = self.base / "desk" / "Copy"
-            for number in range(12):
-                self.write(copy / f"week{number:02}.md", f"Lecture {number} about momentum and energy.")
-            report = self.run_sync()
-            self.assertGreater(looked.call_count, first)
-        self.assertIn(str(copy), self.item(report, "folder_missing")["detail"])
+        self.course.rename(self.base / "desk" / ".original")
+        copy = self.base / "desk" / "Copy"
+        copy.mkdir()
+        self.assertNotIn(str(copy), self.item(self.run_sync(), "folder_missing")["detail"])
+        for number in range(12):
+            self.write(copy / f"week{number:02}.md", f"Lecture {number} about momentum and energy.")
+        self.assertIn(str(copy), self.item(self.run_sync(), "folder_missing")["detail"])
         self.assertIn(str(copy), self.item(self.run_sync(), "folder_missing")["detail"])
 
 

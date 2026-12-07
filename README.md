@@ -72,7 +72,7 @@ python scripts/workspace.py kag ask "order finding" --scope-id qc101
 
 Answers point to the exact file and page.
 
-After that, change whatever you like: add notes, rename folders, delete files. Your agent runs `sync` at the start of a session. It takes about a second, uses no model, updates the index and follows renamed folders. You are asked only when a decision is yours, for example when a whole folder has disappeared.
+Add notes, rename folders and delete files as needed. At the start of a session, `sync` updates search, follows verified folder moves and retains missing files in the index for 60 days. It takes about a second and uses no model. It asks for a decision when an attached folder is missing or replaced.
 
 Files such as `.env`, keys and databases are never read. Scanned and handwritten pages are transcribed by your agent in batches you start, and they stay marked as unverified until you check them. Details: [references/kag.md](references/kag.md).
 

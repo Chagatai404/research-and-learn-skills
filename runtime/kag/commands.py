@@ -28,16 +28,14 @@ def add_commands(subparsers):
     relocate = actions.add_parser("relocate", help="Point a source at its folder's new place and keep the index")
     relocate.add_argument("selector", metavar="id-or-path")
     relocate.add_argument("path", type=Path)
-    relocate.add_argument("--force", action="store_true", help="Accept a folder with mostly different files")
+    relocate.add_argument("--force", action="store_true", help="Accept a replacement folder, including at the current path")
     remove = actions.add_parser("remove", help="Remove a source and its indexed rows")
     remove.add_argument("selector", metavar="id-or-path")
-    ingest = commands.add_parser("ingest", help="Refresh the index incrementally")
+    ingest = commands.add_parser("ingest", help="Refresh attached folders and retain missing files in the index for 60 days")
     ingest.add_argument("--source", metavar="ID")
     ingest.add_argument("--dry-run", action="store_true")
     ingest.add_argument("--rehash", action="store_true",
                         help="Hash every file instead of trusting size, mtime and ctime")
-    ingest.add_argument("--confirm-removals", action="append", default=[], metavar="SOURCE_OR_SCOPE_ID",
-                        help="Apply a held removal after the user confirmed the files are really gone")
     ask = commands.add_parser("ask", help="Find source passages with exact locators")
     ask.add_argument("query")
     ask.add_argument("--scope-id")
@@ -78,8 +76,7 @@ def dispatch(args) -> dict:
             return store.remove_source(path, args.selector)
         return store.list_sources(path)
     if command == "ingest":
-        return store.ingest(path, args.source, args.dry_run, rehash=args.rehash,
-                            confirm_removals=args.confirm_removals)
+        return store.ingest(path, args.source, args.dry_run, rehash=args.rehash)
     if command == "ask":
         return store.ask(path, args.query, args.scope_id, args.limit)
     if command == "status":

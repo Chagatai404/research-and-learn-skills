@@ -74,28 +74,32 @@ would want to know: moved folders, notes without a place, broken links and
 conflict copies. Use it for daily work; [session start](session-start.md)
 explains the result. `kag ingest` is the lower-level command.
 
-Nothing is dropped because a folder cannot be found. A missing source folder
-keeps its rows and is listed under `unavailable`. If every file of a source
-disappears, or at least 10 files and more than a quarter of it, those documents
-are held and listed under `held_removals`. A held document stays in the index
-until its file returns to the same place or `--confirm-removals` names its
-source. New files never release it, and while a source holds one, further
-disappearances in it are held too. `--confirm-removals` takes a source ID, a
-path, or a scope ID when only one of its folders can be meant. Version 1.4.0
-does not know about holds, so do not run it against an index you share with a
-newer version.
+When a file disappears from a readable source, search, linking, counts and
+transcription skip its document. The index retains its text, pages and links
+for 60 days. The same content can return anywhere in that source without
+extraction. When the source can be read, ingestion purges expired missing
+documents. Cached transcripts survive purges and source removal. A missing or
+unreadable source folder keeps the index as it was. If all active files in a
+source disappear, or at least ten and more than a quarter, `sync` adds
+`many_files_gone` under `changes`.
 
-`sync` recognises a folder that was renamed or moved on the same drive and
-follows it, whatever was reorganised inside; swapped folders are followed too.
-It never follows into a trash or system folder. A folder deleted and recreated
-at the same path stays the same source, under the same hold rule. `kag ingest`
-does not read a source whose folder was replaced: it lists it under `replaced`
-until `sync` has looked for the old one. A source that fails is listed under
-`failed` and the others are still indexed. For a move `sync` cannot prove, use
-`python scripts/workspace.py kag sources relocate SOURCE_ID "NEW_PATH"`, which
-keeps the indexed text and transcripts. It refuses a folder holding less than
-half of the known files unless you add `--force`. Lock files, partial downloads
-and Syncthing conflict copies are not indexed.
+Use this version for writes to an upgraded index. Earlier versions may delete
+rows that this version retains.
+
+`sync` follows a folder move on the same drive when its identity matches and
+it still contains a known file with the same name and size. It follows swapped
+folders together and skips trash and system folders. At the registered path,
+`sync` and `kag ingest` accept the original identity or a folder with at least
+half of the known relative paths and sizes, including recently missing files.
+An empty source can accept any folder. A folder known to belong to another
+source requires explicit relocation, even if its files have matching names
+and sizes. When a different folder is at the path,
+`sync` reports `folder_replaced` and preserves search for the previous content.
+Use `python scripts/workspace.py kag sources relocate SOURCE_ID "NEW_PATH"`
+to follow the original. Add `--force` to explicitly attach a replacement,
+including at the same path. Sources with errors are reported and other sources
+continue indexing. Lock files, partial downloads and Syncthing conflict copies
+are skipped.
 
 Ingest checks file size, modification time and, where the platform records a
 change time, the inode change time (`ctime`) before hashing, which catches a
