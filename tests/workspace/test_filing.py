@@ -1,5 +1,6 @@
 """Filing uses local scratch vaults and an external temporary journal."""
 
+import argparse
 import json
 import os
 import random
@@ -9,6 +10,7 @@ import tempfile
 import time
 import unittest
 from contextlib import ExitStack, suppress
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -254,6 +256,37 @@ class PlaceTests(Vault):
         self.assertEqual(self.targets(report),
                          {f"{folder}/{Path(source).name}" for source, (_, folder) in cases.items()})
         self.assertEqual(set(self.undecided(report)), {"00 Inbox/2026-02-30.md", "00 Inbox/Domain missing.md"})
+
+    def test_a_section_heading_is_not_the_title(self):
+        notes = {"00 Inbox/Weekly plan.md": "Buy milk.", "00 Inbox/Reading list.md": "Novels."}
+        for relative, opening in notes.items():
+            self.put(relative, chr(10).join((opening, "", "# QC101", "", "Homework", "", "# MATH120", "")))
+        self.put("00 Inbox/Opens with it.md", chr(10).join(("", "# QC101 qubits", "", "Text")))
+        before = self.tree()
+        report = self.filer().auto()
+        self.assertEqual(self.targets(report), {f"{COURSE}/Notes/Opens with it.md"})
+        self.assertEqual(set(self.undecided(report)), set(notes))
+        for relative in notes:
+            self.assertEqual((self.root / relative).read_bytes(), before[relative])
+
+    def test_todays_daily_note_waits_until_its_day_is_over(self):
+        today, past = date.today().isoformat(), "2026-01-02"
+        self.put(f"00 Inbox/{today}.md", "Still writing")
+        self.put(f"00 Inbox/{past}.md", "Finished")
+        report = self.filer().auto()
+        self.assertEqual(self.targets(report), {f"05 Daily/{past}.md"})
+        self.assertIn("still be in use", self.reasons(report)[f"00 Inbox/{today}.md"])
+
+    def test_a_percentage_is_not_a_course_code(self):
+        self.put("00 Inbox/QC 101% done.md", "Text")
+        self.assertEqual(self.filer().auto()["filed"], [])
+
+    def test_older_loose_files_in_projects_are_left_alone(self):
+        self.put("01 Projects/QC101 overview.md", "long standing")
+        before = self.tree()
+        for _ in range(2):
+            self.assertEqual(self.filer().auto()["filed"], [])
+        self.assertEqual(self.tree(), before)
 
     def test_a_folder_name_inside_an_ordinary_title_is_only_a_candidate(self):
         name = Path(PROJECT).name
@@ -521,7 +554,8 @@ class ReturnedTests(Vault):
         (self.root / target).rename((self.root / target).with_name("QC101 Qubits.md"))
         self.put("00 Inbox/Untitled.md", "Dear diary, unrelated QC101 text\n")
         self.assertIsNone(self.item(self.sync(), "late_edits"))
-        self.assertReturned("00 Inbox/Untitled.md")
+        item = self.undecided(self.filer().auto())["00 Inbox/Untitled.md"]
+        self.assertNotIn("returned", item)  # every new note starts with this name
 
     def test_copy_and_delete_then_edit_is_still_returned(self):
         source = "00 Inbox/QC101 a.md"
@@ -877,6 +911,29 @@ class CommandTests(Vault):
         self.assertEqual(listed["moves"][0]["id"], receipt)
         self.assertEqual(json.loads(self.run_cli("file", "undo", receipt).stdout)["status"], "undone")
         self.assertNotEqual(self.run_cli("file", "reunite", receipt).returncode, 0)
+
+    def test_a_note_the_user_accepted_in_sync_is_not_filed(self):
+        store.add_source(self.db, self.root / COURSE, "course", "quantum")
+        self.put("00 Inbox/QC101 stays here.md", "On purpose")
+        item = self.item(self.sync(), "unfiled_notes")
+        self.sync(accept=[item["id"]])
+        self.put("00 Inbox/QC101 new.md", "Not seen yet")
+        args = argparse.Namespace(vault=self.root, kag_db=self.db, state_dir=self.state, action="auto",
+                                  dry_run=False, tablet_synced=False, offset=0)
+        self.assertEqual(self.targets(filing.dispatch(args)), {f"{COURSE}/Notes/QC101 new.md"})
+        self.assertTrue((self.root / "00 Inbox/QC101 stays here.md").is_file())
+
+    def test_undo_survives_renaming_the_vault(self):
+        store.add_source(self.db, self.root / COURSE, "course", "quantum")
+        self.put("00 Inbox/QC101 idea.md", "Text")
+        self.sync()
+        receipt = self.move("00 Inbox/QC101 idea.md")["id"]
+        self.sync()
+        renamed = self.base / "Renamed Vault"
+        self.root.rename(renamed)
+        self.assertEqual(Path(sync.sync(self.db, state_dir=self.state)["vault"]), renamed)
+        self.assertEqual(filing.Filing(renamed, self.state).undo(receipt)["status"], "undone")
+        self.assertTrue((renamed / "00 Inbox/QC101 idea.md").is_file())
 
     def test_two_processes_contend_for_one_vault_lock(self):
         source = "00 Inbox/QC101 Shared.md"

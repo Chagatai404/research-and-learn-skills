@@ -104,15 +104,16 @@ def _born_since(path, first):
 def inbox_place(root, relative, first=None):
     """Whether a vault-relative file is in one of the user's filing inboxes.
 
-    With the record of the first use, an older file or notebook folder at the vault root is not.
+    With the record of the first use, an older file or notebook folder at the vault root, or an older
+    loose file in 01 Projects, is not.
     """
     parts = PurePosixPath(relative).parts
     if not parts or any(_protected(part) for part in parts) or "pages" in map(_key, parts[:-1]):
         return False
     top = _key(parts[0])
-    if len(parts) == 1:
+    if len(parts) == 1 or len(parts) == 2 and top == PROJECTS.casefold():
         return top != "home.md" and (first is None or _born_since(Path(root) / relative, first))
-    if top in INBOXES or (len(parts) == 2 and top == PROJECTS.casefold()):
+    if top in INBOXES:
         return True
     canonical = {PROJECTS.casefold(), "02 knowledge", "03 sources", "04 decisions", "05 daily"}
     if len(parts) == 2 and top not in canonical and _notebook(parts[-1]):
@@ -378,6 +379,14 @@ def _state(root, state_dir):
     return vault.checked(base / vault.digest(os.fsencode(os.path.normcase(root))))
 
 
+def follow_vault(old, root, state_dir=DEFAULT_STATE):
+    """Keep the journal of a vault that was renamed or moved. It is stored by vault path."""
+    after = _state(root, state_dir)
+    before = after.parent / vault.digest(os.fsencode(os.path.normcase(old)))
+    if before != after and before.is_dir() and not after.exists():
+        os.rename(before, after)
+
+
 def _read_first_use(state):
     content = vault.read(state / "first-use.json")
     return None if content is None else json.loads(content)
@@ -423,7 +432,7 @@ def _has(text, words):
 
 def _has_code(text, letters, digits):
     """`QC101` in any case; with a space only as `MATH 120`, so that ordinary prose does not match."""
-    found = re.finditer(rf"(?<!\w){re.escape(letters)}( ?){re.escape(digits)}(?!\w)",
+    found = re.finditer(rf"(?<!\w){re.escape(letters)}( ?){re.escape(digits)}(?![\w%])",
                         unicodedata.normalize("NFC", text), re.I)
     return any(not match[1] or match[0][:len(letters)].isupper() for match in found)
 
@@ -431,6 +440,10 @@ def _has_code(text, letters, digits):
 def _full_name(label, name):
     """The folder name set off before a separator, or alone. Elsewhere it may be ordinary words."""
     return _key(SEPARATOR.split(label, maxsplit=1)[0].strip()) == _key(name)
+
+
+# Names that apps give to every new note, so a second one is not the first one coming back.
+GENERIC = re.compile(r"(?:untitled|new note|new notebook|adsız|isimsiz|yeni not)(?:[ -]?\d+)?")
 
 
 def _note_name(path):
@@ -441,7 +454,9 @@ def _title(path, text, properties):
     title = properties.get("title") or ""
     if not title:
         front = FRONT.match(text)
-        heading = re.search(r"^ {0,3}#[ \t]+([^\r\n]+)", _mask(text)[front.end() if front else 0:], re.M)
+        # Only a heading that opens the note is its title. A planner has one section per course.
+        heading = re.match(r"﻿?(?:[ \t]*\r?\n)* {0,3}#[ \t]+([^\r\n]+)",
+                           _mask(text)[front.end() if front else 0:])
         title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[1]).strip() if heading else ""
     return title or _note_name(path)
 
@@ -541,10 +556,13 @@ class Filing:
                 candidates.add(folder)
         if path.suffix.casefold() == ".md" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.stem):
             try:
-                date.fromisoformat(path.stem)
-                matches["05 Daily"].add("date filename")
+                day = date.fromisoformat(path.stem)
             except ValueError:
-                pass
+                day = None
+            if day and day >= date.today():
+                raise ValueError("This daily note may still be in use. It is filed after its day")
+            if day:
+                matches["05 Daily"].add("date filename")
         if kind in {"decision", "paper"}:
             matches["04 Decisions" if kind == "decision" else "03 Sources/Papers"].add(f"type: {kind}")
         if kind == "concept":
@@ -577,7 +595,8 @@ class Filing:
         if first is None and not dry_run:
             notebooks = (path for path in self.root.glob("*/*" + NOTEBOOK) if inbox_place(self.root, self._rel(path)))
             present = [(path.name, _identity(os.stat(path, follow_symlinks=False)))
-                       for path in (*self.root.iterdir(), *notebooks) if path.is_file() and not path.is_symlink()]
+                       for path in (*self.root.iterdir(), *self.root.glob(f"{PROJECTS}/*"), *notebooks)
+                       if path.is_file() and not path.is_symlink()]
             first = {"at": time.time_ns(), "names": [_key(name) for name, _ in present],
                      "identities": [identity for _, identity in present]}
             vault.write(self.state / "first-use.json", vault.json_bytes(first), None)
@@ -585,7 +604,7 @@ class Filing:
 
     def _inbox(self, relative, first):
         """An inbox place; before the first use nothing at the vault root counts."""
-        named = _key(relative.split("/")[0]) in INBOXES | {PROJECTS.casefold()}
+        named = _key(relative.split("/")[0]) in INBOXES
         return (named or first is not None) and inbox_place(self.root, relative, first)
 
     def _save(self, record, *, new=False):
@@ -631,7 +650,7 @@ class Filing:
             versions = [version for *_, version in _since(written, record) if version]
             own = anchor.get("restored_identity") or (versions or [anchor["identity"]])[-1]
             same_file = identity is not None and identity == own
-            same_place = _key(record["from"]) == _key(relative)
+            same_place = _key(record["from"]) == _key(relative) and not GENERIC.fullmatch(_key(_note_name(path)))
             if same_file or same_place:
                 filed = check_node(self.root / record["to"])
                 if same_file and _identity(filed) != own or same_place and filed is None:
@@ -837,7 +856,7 @@ class Filing:
 
     # --- commands ------------------------------------------------------------------------------
 
-    def auto(self, *, dry_run=False, tablet_synced=False, offset=0):
+    def auto(self, *, dry_run=False, tablet_synced=False, offset=0, kept=()):
         deadline = time.monotonic() + TIME_LIMIT
         filed, undecided, waiting, ready, recovered = [], [], [], [], []
         remaining, busy = 0, set()
@@ -861,7 +880,7 @@ class Filing:
             history = list(_history(self.state))
             for relative in sorted(snap.files.values()):
                 if (not _candidate_file(relative) or _suffix(relative) in IMAGES or relative in busy
-                        or not self._inbox(relative, first)):
+                        or relative in kept or not self._inbox(relative, first)):
                     continue
                 if time.monotonic() >= deadline or len(filed) >= MAX_FILED:
                     remaining += 1
@@ -1165,14 +1184,18 @@ def dispatch(args):
         raise ValueError(f"Not an Obsidian vault: {chosen}")
     with store.connect(args.kag_db) as db:
         sources = store._sources(db)
-        root, lost, _ = sync._vault(sources, chosen, sync._settings(db))
+        root, lost, renamed = sync._vault(sources, chosen, sync._settings(db))
+        kept = sync.kept_notes(db)
     if lost:
         raise ValueError(f"The vault is not where it was: {lost}. Run `python scripts/workspace.py sync` first.")
     if root is None:
         raise ValueError("No Obsidian vault found. Use --vault or run sync with --vault once.")
+    if renamed and not getattr(args, "dry_run", False):
+        follow_vault(renamed, root, args.state_dir)
     filing = Filing(root, args.state_dir, sources)
     if args.action == "auto":
-        return filing.auto(dry_run=args.dry_run, tablet_synced=args.tablet_synced, offset=args.offset)
+        return filing.auto(dry_run=args.dry_run, tablet_synced=args.tablet_synced, offset=args.offset,
+                           kept=kept)
     if args.action == "move":
         return filing.move(args.source, args.dest_folder, reason=args.reason, name=args.name,
                            asked=args.asked, tablet_synced=args.tablet_synced, dry_run=args.dry_run)

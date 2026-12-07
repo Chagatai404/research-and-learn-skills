@@ -470,6 +470,11 @@ def _remembered(db, table):
     return known
 
 
+def kept_notes(db):
+    """Unfiled notes the user wants to keep where they are (``sync --accept``)."""
+    return _remembered(db, "sync_accepted").get(_item("unfiled_notes", "vault", (), "", "")["id"], set())
+
+
 def _accept(kag_db, items, ids):
     """Accept only names the user could have seen in an earlier report."""
     found = {item["id"]: item for item in items}
@@ -568,6 +573,8 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
             from runtime.workspace import filing
 
             journal = state_dir or filing.DEFAULT_STATE
+            if renamed and not dry_run:
+                filing.follow_vault(renamed, vault, journal)
             found, links, unreadable_vault, vault_files = _inspect_vault(vault, sources, links,
                                                                          filing.first_use(vault, journal))
             items += found
