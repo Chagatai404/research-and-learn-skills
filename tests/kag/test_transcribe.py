@@ -208,7 +208,7 @@ class TranscriptionTests(unittest.TestCase):
             db.execute("INSERT INTO source VALUES (?, ?, ?, ?, ?, ?, ?)",
                        (1, str(self.root), "course", "old", "[]", "[]", "now"))
             digest = hashlib.sha256(scan.read_bytes()).hexdigest()
-            db.execute("INSERT INTO document VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO document(id, source, relpath, kind, sha256, mtime, size, pages, status, extractor, error, indexed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (1, 1, scan.name, "pdf", digest, 0, 0, 1, "needs_transcription", "pdftotext", None, "now"))
             db.execute("INSERT INTO page VALUES (1, 1, 0, 1)")
         self.assertEqual(transcribe.status(self.db)["pending"], 1)

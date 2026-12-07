@@ -25,9 +25,13 @@ def add_commands(subparsers):
     add.add_argument("--include", action="append", default=[])
     add.add_argument("--exclude", action="append", default=[])
     listing = actions.add_parser("list", help="List registered source folders")
+    relocate = actions.add_parser("relocate", help="Point a source at its folder's new place and keep the index")
+    relocate.add_argument("selector", metavar="id-or-path")
+    relocate.add_argument("path", type=Path)
+    relocate.add_argument("--force", action="store_true", help="Accept a replacement folder, including at the current path")
     remove = actions.add_parser("remove", help="Remove a source and its indexed rows")
     remove.add_argument("selector", metavar="id-or-path")
-    ingest = commands.add_parser("ingest", help="Refresh the index incrementally")
+    ingest = commands.add_parser("ingest", help="Refresh attached folders and retain missing files in the index for 60 days")
     ingest.add_argument("--source", metavar="ID")
     ingest.add_argument("--dry-run", action="store_true")
     ingest.add_argument("--rehash", action="store_true",
@@ -54,7 +58,7 @@ def add_commands(subparsers):
     ignore = actions.add_parser("ignore", help="Keep the text layer for matching PDFs")
     for parser in (require, ignore):
         parser.add_argument("pattern", metavar="PATH_OR_GLOB")
-    for parser in (add, listing, remove, ingest, ask, status, transcription, export, submit, verify, progress,
+    for parser in (add, listing, relocate, remove, ingest, ask, status, transcription, export, submit, verify, progress,
                    require, ignore):
         _database_option(parser)
 
@@ -66,6 +70,8 @@ def dispatch(args) -> dict:
         action = args.kag_source_command
         if action == "add":
             return store.add_source(path, args.path, args.scope, args.scope_id, args.include, args.exclude)
+        if action == "relocate":
+            return store.relocate_source(path, args.selector, args.path, args.force)
         if action == "remove":
             return store.remove_source(path, args.selector)
         return store.list_sources(path)

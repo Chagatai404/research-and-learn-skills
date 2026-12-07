@@ -7,6 +7,7 @@ KAG database (rebuildable, outside any vault). Linking is lexical: no model call
 import hashlib
 import json
 import re
+import stat
 import sqlite3
 from pathlib import Path
 
@@ -72,8 +73,12 @@ def open_profile(profile_db):
     if profile_db is None:
         return None
     path = Path(profile_db).expanduser().resolve()
-    if not path.is_file():
+    try:
+        info = path.stat()
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Not a regular learner profile file: {path}")
     db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only = ON")
@@ -137,7 +142,7 @@ def scope_nodes(kag, nodes, scope_id):
     if kag.execute("SELECT 1 FROM sqlite_master WHERE name = 'kag_mention'").fetchone():
         mentioned = {row[0] for row in kag.execute(
             "SELECT DISTINCT m.node FROM kag_mention m JOIN document d ON d.id = m.document "
-            "JOIN source s ON s.id = d.source WHERE s.scope_id = ?", (scope_id,))}
+            f"JOIN source s ON s.id = d.source WHERE s.scope_id = ? AND {store.active(kag)}", (scope_id,))}
     return {key: node for key, node in nodes.items()
             if node["scope"] == scope_id or key in mentioned}
 
@@ -220,7 +225,7 @@ def link(kag_db, profile_db, scope_id=None):
         store.require_scope(db, scope_id)
         for statement in SCHEMA:
             db.execute(statement)
-        sql = ("SELECT d.id FROM document d JOIN source s ON s.id = d.source WHERE d.status = 'ok'"
+        sql = (f"SELECT d.id FROM document d JOIN source s ON s.id = d.source WHERE d.status = 'ok' AND {store.active(db)}"
                + (" AND s.scope_id = ?" if scope_id is not None else "") + " ORDER BY d.id")
         documents = [row[0] for row in db.execute(sql, (scope_id,) if scope_id is not None else ())]
         stats["documents"] = len(documents)
@@ -266,7 +271,8 @@ def link(kag_db, profile_db, scope_id=None):
         if scope_id is None:
             marks = ",".join("?" * len(current)) or "''"
             stats["mentions_removed"] += db.execute(
-                f"DELETE FROM kag_mention WHERE node NOT IN ({marks})", tuple(current)).rowcount
+                f"DELETE FROM kag_mention WHERE node NOT IN ({marks}) AND document IN "
+                f"(SELECT d.id FROM document d WHERE {store.active(db)})", tuple(current)).rowcount
     return stats
 
 
@@ -311,7 +317,7 @@ def propose(kag_db, items, scope_id=None):
                 reject("aliases must be a list of strings")
                 continue
             sql = ("SELECT chunk.text, s.scope_id FROM chunk JOIN document d ON d.id = chunk.document "
-                   "JOIN source s ON s.id = d.source WHERE chunk.locator = ?")
+                   f"JOIN source s ON s.id = d.source WHERE chunk.locator = ? AND {store.active(db)}")
             params = [locator]
             if scope_id is not None:
                 sql += " AND s.scope_id = ?"

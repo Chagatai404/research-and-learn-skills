@@ -66,11 +66,15 @@ Register the folders that hold your course files, papers and notes. They are ind
 
 ```shell
 python scripts/workspace.py kag sources add PATH_TO_COURSE_FOLDER --scope course --id qc101
-python scripts/workspace.py kag ingest
+python scripts/workspace.py sync
 python scripts/workspace.py kag ask "order finding" --scope-id qc101
 ```
 
-Answers point to the exact file and page. Running `ingest` again only processes what changed. Files such as `.env`, keys and databases are never read. Scanned and handwritten pages are transcribed by your agent in batches you start, and they stay marked as unverified until you check them. Details: [references/kag.md](references/kag.md).
+Answers point to the exact file and page.
+
+Add notes, rename folders and delete files as needed. At the start of a session, `sync` updates search, follows verified folder moves and retains missing files in the index for 60 days. It takes about a second and uses no model. It asks for a decision when an attached folder is missing or replaced.
+
+Files such as `.env`, keys and databases are never read. Scanned and handwritten pages are transcribed by your agent in batches you start, and they stay marked as unverified until you check them. Details: [references/kag.md](references/kag.md).
 
 ## Your data
 
@@ -100,7 +104,7 @@ python scripts/profile.py restore PATH_TO_BACKUP    # on the new one, before you
 python -m pip install "jsonschema>=4,<5"
 python -m unittest discover -s tests
 python scripts/build_plugin.py
-python scripts/verify_distribution.py 1.4.0
+python scripts/verify_distribution.py 1.4.1
 ```
 
 The build writes both ZIPs, a local marketplace and `SHA256SUMS` to `dist/`. `skills/` holds the agent instructions, `runtime/` the Python code (standard library only), and `references/` the guides the agents read.
