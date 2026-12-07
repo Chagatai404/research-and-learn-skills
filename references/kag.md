@@ -76,12 +76,26 @@ explains the result. `kag ingest` is the lower-level command.
 
 Nothing is dropped because a folder cannot be found. A missing source folder
 keeps its rows and is listed under `unavailable`. If every file of a source
-disappears, or at least 10 files and more than a quarter of it, the removal is
-listed under `held_removals` until `--confirm-removals SOURCE_ID`. `sync`
-recognises a folder that was renamed or moved on the same drive and follows it.
-For any other move, use `kag sources relocate ID NEW_PATH`, which keeps the
-indexed text and transcripts. Lock files, partial downloads and Syncthing
-conflict copies are not indexed.
+disappears, or at least 10 files and more than a quarter of it, those documents
+are held and listed under `held_removals`. A held document stays in the index
+until its file returns to the same place or `--confirm-removals` names its
+source. New files never release it, and while a source holds one, further
+disappearances in it are held too. `--confirm-removals` takes a source ID, a
+path, or a scope ID when only one of its folders can be meant. Version 1.4.0
+does not know about holds, so do not run it against an index you share with a
+newer version.
+
+`sync` recognises a folder that was renamed or moved on the same drive and
+follows it, whatever was reorganised inside; swapped folders are followed too.
+It never follows into a trash or system folder. A folder deleted and recreated
+at the same path stays the same source, under the same hold rule. `kag ingest`
+does not read a source whose folder was replaced: it lists it under `replaced`
+until `sync` has looked for the old one. A source that fails is listed under
+`failed` and the others are still indexed. For a move `sync` cannot prove, use
+`python scripts/workspace.py kag sources relocate SOURCE_ID "NEW_PATH"`, which
+keeps the indexed text and transcripts. It refuses a folder holding less than
+half of the known files unless you add `--force`. Lock files, partial downloads
+and Syncthing conflict copies are not indexed.
 
 Ingest checks file size, modification time and, where the platform records a
 change time, the inode change time (`ctime`) before hashing, which catches a

@@ -36,7 +36,7 @@ def add_commands(subparsers):
     ingest.add_argument("--dry-run", action="store_true")
     ingest.add_argument("--rehash", action="store_true",
                         help="Hash every file instead of trusting size, mtime and ctime")
-    ingest.add_argument("--confirm-removals", action="append", default=[], metavar="SOURCE_ID",
+    ingest.add_argument("--confirm-removals", action="append", default=[], metavar="SOURCE_OR_SCOPE_ID",
                         help="Apply a held removal after the user confirmed the files are really gone")
     ask = commands.add_parser("ask", help="Find source passages with exact locators")
     ask.add_argument("query")

@@ -36,12 +36,13 @@ def add_commands(subparsers):
         _options(parser)
     check = subparsers.add_parser("sync", help="Update the index after changes in your folders and report what needs a decision")
     check.add_argument("--vault", type=Path, help="Obsidian vault; needed once, and only if no vault folder is attached")
+    check.add_argument("--forget-vault", action="store_true", help="Stop looking for a vault that is gone for good")
     check.add_argument("--dry-run", action="store_true", help="Report without changing the index")
-    check.add_argument("--confirm-removals", action="append", default=[], metavar="SOURCE_ID",
+    check.add_argument("--confirm-removals", action="append", default=[], metavar="SOURCE_OR_SCOPE_ID",
                        help="The user confirmed that the missing files of this source are really gone")
     check.add_argument("--accept", action="append", default=[], metavar="ITEM_ID",
                        help="The user is content with this item; report it again only when something new joins it")
-    check.add_argument("--all", action="store_true", help="Describe every open item, not only new ones")
+    check.add_argument("--all", action="store_true", help="Describe every open item with every name")
     _options(check, scope=False)
     check.set_defaults(kag_knowledge_command="sync")
 
@@ -55,7 +56,8 @@ def dispatch(args) -> dict:
         return knowledge.link(args.kag_db, args.profile, args.scope_id)
     if command == "sync":
         return sync.sync(args.kag_db, args.profile, vault=args.vault, dry_run=args.dry_run,
-                         confirm_removals=args.confirm_removals, accept=args.accept, everything=args.all)
+                         confirm_removals=args.confirm_removals, accept=args.accept, everything=args.all,
+                         forget_vault=args.forget_vault)
     if command == "kag-propose":
         items = json.loads(Path(args.file).read_text(encoding="utf-8"))
         return knowledge.propose(args.kag_db, items, args.scope_id)

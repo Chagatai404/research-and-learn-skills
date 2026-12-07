@@ -9,6 +9,7 @@ import stat
 import time
 import unicodedata
 import zlib
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ from . import extract, paths, transcribe
 
 DEFAULT_DB = Path.home() / STATE_DIR_NAME / "kag.sqlite3"
 SCOPES = ("course", "project", "knowledge")
+COUNTS = ("new", "changed", "unchanged", "removed", "unsupported", "needs_transcription", "errors", "extractions")
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS source (
         id INTEGER PRIMARY KEY, root TEXT NOT NULL UNIQUE,
@@ -38,6 +40,10 @@ SCHEMA = (
         document INTEGER NOT NULL REFERENCES document(id) ON DELETE CASCADE,
         page INTEGER NOT NULL, chars INTEGER NOT NULL, needs_transcription INTEGER NOT NULL,
         PRIMARY KEY (document, page)
+    )""",
+    # Documents whose file disappeared together with many others. They stay until the user confirms.
+    """CREATE TABLE IF NOT EXISTS held_removal (
+        document INTEGER PRIMARY KEY REFERENCES document(id) ON DELETE CASCADE, held TEXT NOT NULL
     )""",
 )
 FTS = """CREATE VIRTUAL TABLE chunk USING fts5(
@@ -134,6 +140,28 @@ def folder_identity(path):
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def same_identity(first, second):
+    """True when both identities name one folder. Missing identities never match."""
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    if os.name != "nt":
+        return False
+    # Python 3.12 widened the Windows volume number; its low 32 bits are what 3.11 recorded.
+    (device, number), (other_device, other_number) = first.split(":"), second.split(":")
+    return number == other_number and int(device) & 0xFFFFFFFF == int(other_device) & 0xFFFFFFFF
+
+
+def is_folder(path):
+    """True for a real directory, also on a filesystem that reports no file numbers."""
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not paths.is_link(info)
+
+
 def _sources(db):
     return [_source_dict(row) for row in db.execute("SELECT * FROM source ORDER BY id")]
 
@@ -213,6 +241,43 @@ def content_match(db, source_id, folder, sample=40):
     return (found / len(rows) if rows else None), len(rows)
 
 
+def holds_known_file(db, source_id, folder, entries=20_000):
+    """True when ``folder`` still has at least one file known for the source, wherever it lies inside.
+
+    Some file systems give a new folder the number of a deleted one, so a number alone proves nothing.
+    """
+    rows = db.execute("SELECT relpath, size FROM document WHERE source = ?", (source_id,)).fetchall()
+    if not rows or any((Path(folder) / row["relpath"]).is_file() for row in rows[:200]):
+        return True
+    known = {(row["relpath"].rsplit("/", 1)[-1], row["size"]) for row in rows}
+    for base, _, names in os.walk(folder):
+        for name in names:
+            entries -= 1
+            if entries < 0:
+                return False
+            try:
+                if (name, os.stat(os.path.join(base, name), follow_symlinks=False).st_size) in known:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def _point(db, path, source, root, force=False):
+    """The one rule for a move: the same folder identity proves it, otherwise most files must be there."""
+    paths.validate_root(root)
+    paths.validate_db(paths.normalize(path), [root])
+    identity = folder_identity(root)
+    if not force and not same_identity(identity, source.get("identity")):
+        share, _ = content_match(db, source["id"], root)
+        if share is not None and share < 0.5:
+            raise ValueError(
+                f"Only {share:.0%} of the files known for {source['root']} are in {root}. Check the folder. If it "
+                f"really replaces the old one, run `python scripts/workspace.py kag sources relocate {source['id']} "
+                f'"{root}" --force`.')
+    db.execute("UPDATE source SET root = ?, identity = ? WHERE id = ?", (str(root), identity, source["id"]))
+
+
 def relocate_source(path, selector, new_root, force=False):
     """Point a source at the folder's new place. Indexed text and transcripts are kept."""
     root = chosen_path(Path(new_root).expanduser())
@@ -221,13 +286,44 @@ def relocate_source(path, selector, new_root, force=False):
         source = _select_source(db, selector)
         if any(Path(other["root"]) == root for other in _sources(db)):
             raise ValueError(f"Source is already registered: {root}")
-        share, _ = content_match(db, source["id"], root)
-        if share is not None and share < 0.5 and not force:
-            raise ValueError(f"Only {share:.0%} of the files known for {source['root']} are in {root}. "
-                             "Check the folder, or use --force if it really replaces the old one.")
-        db.execute("UPDATE source SET root = ?, identity = ? WHERE id = ?",
-                   (str(root), folder_identity(root), source["id"]))
+        _point(db, path, source, root, force)
         return {"source": source["id"], "from": source["root"], "to": str(root)}
+
+
+def _linked(sources, moves):
+    """Group moves that depend on each other, such as two swapped folders."""
+    owner = {Path(source["root"]): key for key, source in sources.items()}
+    groups = []
+    for key, root in moves.items():
+        group = {key, owner[root]} if owner.get(root) in moves else {key}
+        for other in [other for other in groups if other & group]:
+            groups.remove(other)
+            group |= other
+        groups.append(group)
+    return [sorted(group) for group in groups]
+
+
+def relocate_sources(path, moves):
+    """Follow several moves in one transaction. Returns ``{source ID: error}`` for those not followed."""
+    failed = {}
+    with connect(path, write=True) as db:
+        sources = {source["id"]: source for source in _sources(db)}
+        moves = {key: Path(root) for key, root in moves.items()
+                 if key in sources and Path(sources[key]["root"]) != Path(root)}  # others were followed already
+        for group in _linked(sources, moves):
+            db.execute("SAVEPOINT move")
+            try:
+                for key in group:  # roots are unique, so swapped folders need a free place in between
+                    db.execute("UPDATE source SET root = ? WHERE id = ?", (f"moving:{key}", key))
+                for key in group:
+                    if any(other["id"] != key and Path(other["root"]) == moves[key] for other in _sources(db)):
+                        raise ValueError(f"Source is already registered: {moves[key]}")
+                    _point(db, path, sources[key], moves[key])
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                db.execute("ROLLBACK TO move")
+                failed.update(dict.fromkeys(group, str(exc)))
+            db.execute("RELEASE move")
+    return failed
 
 
 def remove_source(path, selector):
@@ -464,85 +560,163 @@ def _hold_removals(gone, known):
     return gone > 0 and (gone == known or (gone >= 10 and gone * 4 > known))
 
 
-def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False, confirm_removals=(), events=None):
+def confirmed_sources(db, selectors):
+    """Source IDs named by ``--confirm-removals``: a source ID, a path, or a scope ID that means one."""
+    if not selectors:
+        return set()
+    sources = _sources(db) if _table_sql(db, "source") else []
+    holding = {row[0] for row in db.execute(
+        "SELECT d.source FROM held_removal h JOIN document d ON d.id = h.document")} \
+        if _table_sql(db, "held_removal") else set()
+    chosen = set()
+    for selector in map(str, selectors):
+        found = [source for source in sources
+                 if str(source["id"]) == selector or Path(source["root"]) == paths.normalize(selector)]
+        if not found:
+            scoped = [source for source in sources if source["scope_id"] == selector]
+            if not scoped:
+                raise ValueError(f"No source or scope {selector!r}. "
+                                 "`python scripts/workspace.py kag sources list` shows both.")
+            found = [source for source in scoped if source["id"] in holding] or scoped
+            if len(found) > 1:
+                numbers = ", ".join(str(source["id"]) for source in found)
+                raise ValueError(f"Scope {selector!r} has several folders. Use a source ID: {numbers}.")
+        chosen.add(found[0]["id"])
+    return chosen
+
+
+def _read_source(db, entry, old, rules, tools, dry_run, scratch, rehash, pdf_override):
+    """Index one source's files. Rows left in ``old`` afterwards have no file any more."""
+    root, source_id = Path(entry["root"]), entry["id"]
+    found = {"counts": dict.fromkeys(COUNTS, 0), "events": [], "added": Counter(), "protected": [], "present": []}
+    counts, inaccessible = found["counts"], []
+
+    def on_error(path, _reason):
+        counts["errors"] += 1
+        inaccessible.append(path)
+
+    for file, relpath, suffix in paths.walk(root, entry["include"], entry["exclude"],
+                                           extract.FORMATS, on_error, found["protected"].append):
+        if pdf_override and (suffix != "pdf" or not _matches_pdf_rule(file, relpath, pdf_override[0])):
+            continue
+        try:
+            if _is_sidecar(file, root):
+                continue
+        except OSError as exc:
+            on_error(file, exc)
+            continue
+        before = counts["new"], counts["changed"]
+        if file.name.casefold().endswith(".notebook.md"):
+            retained = _index_notebook(db, source_id, root, file, relpath, old.get(relpath), counts, dry_run)
+        else:
+            pdf_mode = next((rule["mode"] for rule in rules
+                             if _matches_pdf_rule(file, relpath, rule["pattern"])), "auto") \
+                if suffix == "pdf" else "auto"
+            retained = _index_file(db, source_id, file, relpath, suffix, old.get(relpath),
+                                   tools, counts, dry_run, scratch, pdf_mode, rehash)
+        if retained and relpath in old:
+            found["present"].append(old.pop(relpath)["id"])
+        if (counts["new"], counts["changed"]) != before:
+            kind = "new" if counts["new"] != before[0] else "changed"
+            row = None if dry_run else db.execute(
+                "SELECT sha256 FROM document WHERE source = ? AND relpath = ?", (source_id, relpath)).fetchone()
+            digest = row["sha256"] if row else None
+            if kind == "new" and digest:
+                found["added"][digest] += 1
+            found["events"].append((kind, source_id, relpath, digest))
+    found["missing"] = [row for relpath, row in old.items()
+                        if not any((root / relpath).is_relative_to(folder) for folder in inaccessible)]
+    return found
+
+
+def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False, confirm_removals=(), events=None,
+           follow=False, skip=()):
     """Refresh the index. A folder that is missing keeps its rows, and a mass disappearance is held.
 
-    ``confirm_removals`` lists source IDs whose held removals may be applied. ``events`` collects
+    A held document stays until its file returns or ``confirm_removals`` names its source. While a
+    source holds one, nothing else is dropped from it. A source that fails is reported under
+    ``failed`` and the others are still read. ``follow`` accepts a new folder at a source's path;
+    without it that source is only reported under ``replaced``, because ``sync`` has to look for the
+    old folder first. ``skip`` lists source IDs not to read. ``events`` collects
     ``(kind, source, relpath, sha256)`` for callers that report what changed.
     """
     started = time.perf_counter()
     path = paths.normalize(path)
-    counts = dict.fromkeys(("new", "changed", "unchanged", "removed", "unsupported",
-                            "needs_transcription", "errors", "extractions"), 0)
+    counts = dict.fromkeys(COUNTS, 0)
     tools = extract.detect_tools()
     removed, unavailable, held, gone = [], [], [], []
+    failed, replaced = [], []
     protected = []
-    added = set()
-    confirmed = {int(item) for item in confirm_removals}
+    added = Counter()
     with connect(path, write=not dry_run) as db:
+        confirmed = confirmed_sources(db, confirm_removals)
         if pdf_override:
             db.execute("INSERT OR REPLACE INTO transcribe_override(pattern, mode) VALUES (?, ?)", pdf_override)
         rules = db.execute("SELECT pattern, mode FROM transcribe_override ORDER BY id DESC").fetchall() \
             if _table_sql(db, "transcribe_override") else []
+        holding = {row[0] for row in db.execute("SELECT document FROM held_removal")} \
+            if _table_sql(db, "held_removal") else set()
         for entry in [_select_source(db, source)] if source is not None else _sources(db):
-            root = Path(entry["root"])
-            source_id = entry["id"]
-            old = {row["relpath"]: row for row in db.execute(
-                "SELECT * FROM document WHERE source = ?", (source_id,))}
-            if pdf_override:
-                old = {relpath: row for relpath, row in old.items() if row["kind"] == "pdf"
-                       and _matches_pdf_rule(root / relpath, relpath, pdf_override[0])}
-            inaccessible = []
-            identity = folder_identity(root)
-            if identity is None:
-                unavailable.append({"source": source_id, "scope": entry["scope_id"], "root": entry["root"]})
+            if entry["id"] in skip:
                 continue
-            if not dry_run and entry.get("identity") != identity:
-                db.execute("UPDATE source SET identity = ? WHERE id = ?", (identity, source_id))
-            known = len(old)
-
-            def on_error(path, _reason):
-                counts["errors"] += 1
-                inaccessible.append(path)
-
-            for file, relpath, suffix in paths.walk(root, entry["include"], entry["exclude"],
-                                                   extract.FORMATS, on_error, protected.append):
-                if pdf_override and (suffix != "pdf" or not _matches_pdf_rule(file, relpath, pdf_override[0])):
+            root = Path(entry["root"])
+            place = {"source": entry["id"], "scope": entry["scope_id"], "root": entry["root"]}
+            db.execute("SAVEPOINT source")
+            try:
+                if not is_folder(root):
+                    unavailable.append(place)
                     continue
-                try:
-                    if _is_sidecar(file, root):
-                        continue
-                except OSError as exc:
-                    on_error(file, exc)
+                identity, stored = folder_identity(root), entry.get("identity")
+                if identity and stored and not follow and not same_identity(identity, stored):
+                    replaced.append(place)
                     continue
-                before = counts["new"], counts["changed"]
-                if file.name.casefold().endswith(".notebook.md"):
-                    retained = _index_notebook(db, source_id, root, file, relpath, old.get(relpath), counts, dry_run)
-                else:
-                    pdf_mode = next((rule["mode"] for rule in rules
-                                     if _matches_pdf_rule(file, relpath, rule["pattern"])), "auto") \
-                        if suffix == "pdf" else "auto"
-                    retained = _index_file(db, source_id, file, relpath, suffix, old.get(relpath),
-                                           tools, counts, dry_run, path.parent, pdf_mode, rehash)
-                if retained:
-                    old.pop(relpath, None)
-                if (counts["new"], counts["changed"]) != before:
-                    kind = "new" if counts["new"] != before[0] else "changed"
-                    row = None if dry_run else db.execute(
-                        "SELECT sha256 FROM document WHERE source = ? AND relpath = ?", (source_id, relpath)).fetchone()
-                    digest = row["sha256"] if row else None
-                    if kind == "new" and digest:
-                        added.add(digest)
-                    if events is not None:
-                        events.append((kind, source_id, relpath, digest))
-            gone.append((entry, known, [row for relpath, row in old.items()
-                                        if not any((root / relpath).is_relative_to(folder) for folder in inaccessible)]))
+                old = {row["relpath"]: row for row in db.execute(
+                    "SELECT * FROM document WHERE source = ?", (entry["id"],))}
+                if pdf_override:
+                    old = {relpath: row for relpath, row in old.items() if row["kind"] == "pdf"
+                           and _matches_pdf_rule(root / relpath, relpath, pdf_override[0])}
+                known = len(old)
+                if not dry_run and identity and stored != identity:
+                    db.execute("UPDATE source SET identity = ? WHERE id = ?", (identity, entry["id"]))
+                found = _read_source(db, entry, old, rules, tools, dry_run, path.parent, rehash, pdf_override)
+            except Exception as exc:  # whatever one folder does, the others are still read
+                db.execute("ROLLBACK TO source")
+                failed.append({**place, "error": f"{type(exc).__name__}: {exc}"})
+                continue
+            finally:
+                db.execute("RELEASE source")
+            for key, value in found["counts"].items():
+                counts[key] += value
+            added += found["added"]
+            protected += found["protected"]
+            if events is not None:
+                events.extend(found["events"])
+            if not dry_run:  # a file that is back is no longer held
+                db.executemany("DELETE FROM held_removal WHERE document = ?",
+                               ((document,) for document in found["present"] if document in holding))
+            gone.append((entry, known, found["missing"]))
         for entry, known, rows in gone:  # after every source, so a file moved between folders is recognised
-            lost = [row for row in rows if not row["sha256"] or row["sha256"] not in added]
-            if entry["id"] not in confirmed and not pdf_override and _hold_removals(len(lost), known):
+            still = [row for row in rows if row["id"] in holding]
+            moved, lost = [], []
+            for row in rows:
+                if row["id"] in holding:
+                    continue
+                if row["sha256"] and added[row["sha256"]] > 0:
+                    added[row["sha256"]] -= 1
+                    moved.append(row)
+                else:
+                    lost.append(row)
+            if pdf_override:  # applying a rule never removes a missing file; the next refresh decides
+                rows = moved
+            elif entry["id"] not in confirmed and (still or _hold_removals(len(lost), known)):
+                waiting = still + lost
                 held.append({"source": entry["id"], "scope": entry["scope_id"], "root": entry["root"],
-                             "missing": len(lost), "known": known})
-                rows = [row for row in rows if row["sha256"] and row["sha256"] in added]
+                             "missing": len(waiting), "known": known,
+                             "files": sorted(row["relpath"] for row in waiting)})
+                if not dry_run:
+                    db.executemany("INSERT OR IGNORE INTO held_removal VALUES (?, ?)",
+                                   ((row["id"], _now()) for row in lost))
+                rows = moved
             removed.extend((row["id"],) for row in rows)
             if events is not None:
                 events.extend(("removed", entry["id"], row["relpath"], row["sha256"]) for row in rows)
@@ -552,8 +726,8 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False,
             db.executemany("DELETE FROM chunk WHERE document = ?", removed)
             db.executemany("DELETE FROM document WHERE id = ?", removed)
     return {**counts, "removed": len(removed), "protected_names": sorted(protected),
-            "unavailable": unavailable, "held_removals": held, "dry_run": dry_run,
-            "seconds": round(time.perf_counter() - started, 6)}
+            "unavailable": unavailable, "held_removals": held, "failed": failed, "replaced": replaced,
+            "dry_run": dry_run, "seconds": round(time.perf_counter() - started, 6)}
 
 
 def _fold(text):
