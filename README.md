@@ -104,7 +104,7 @@ python scripts/profile.py restore PATH_TO_BACKUP    # on the new one, before you
 python -m pip install "jsonschema>=4,<5"
 python -m unittest discover -s tests
 python scripts/build_plugin.py
-python scripts/verify_distribution.py 1.4.1
+python scripts/verify_distribution.py 1.4.2
 ```
 
 The build writes both ZIPs, a local marketplace and `SHA256SUMS` to `dist/`. `skills/` holds the agent instructions, `runtime/` the Python code (standard library only), and `references/` the guides the agents read.

@@ -36,7 +36,9 @@ The index is yours to keep right. The user's files are theirs.
 | `many_files_gone` under `changes` | This is information. The missing files are out of search and can be restored from the retained index if they return. |
 | `source_failed` | Report the error. Fix the cause if it is yours to fix, then run `python scripts/workspace.py sync`. The other folders were synced. |
 | `vault_missing` | Ask where the vault is: `python scripts/workspace.py sync --vault "VAULT_PATH"`. Gone for good: `python scripts/workspace.py sync --forget-vault`. |
-| `unfiled_notes` | Read the title, folder and first lines. Decide where each note belongs with [the vault structure](vault-structure.md), and propose the moves in one list. Move them when the user agrees. |
+| `unfiled_notes` (including `still_open`) | Run `python scripts/workspace.py file auto`, then follow [filing](vault-structure.md#filing) for `undecided`, `waiting`, `ready_notebooks` and `returned`. Tell the user what was filed, where it went, and that `python scripts/workspace.py file undo ID` puts it back. |
+| `unfinished_filing` | Run the command it shows: `python scripts/workspace.py file undo ID`. |
+| `late_edits` | Tell the user that both copies exist. Change nothing. Once they know: `python scripts/workspace.py sync --accept ITEM_ID`. |
 | `broken_links` | These links worked at an earlier sync. Repair a link when exactly one note can be meant. Ask about the rest. |
 | `sync_conflicts` | Show the difference. Never choose a version yourself. |
 | `pages_to_transcribe` | Offer it once, with the number of pages. It uses the model. When the user agrees: `python scripts/workspace.py kag transcribe next --scope-id SCOPE_ID`. |
@@ -48,7 +50,7 @@ The index is yours to keep right. The user's files are theirs.
 | `vault_areas_not_indexed` | Offer `python scripts/workspace.py kag sources add "VAULT_FOLDER" --scope knowledge --id SCOPE_ID`. |
 | The user likes it as it is | `python scripts/workspace.py sync --accept ITEM_ID` accepts the names already shown. `accept_remaining` gives the count that had never been shown. Use `--all` to see the full list before accepting it. Urgent items stay open until settled. |
 
-Never undo a change the user made, and never move a note out of a folder where the user put it.
+Use filing for the user's inboxes. Moving a note from anywhere else requires the user's explicit request: `python scripts/workspace.py file move "SOURCE" "DEST_FOLDER" --reason "TEXT" --asked`. Never undo a change the user made.
 
 ## Courses and projects
 

@@ -55,7 +55,8 @@ def dispatch(args) -> dict:
         return knowledge.link(args.kag_db, args.profile, args.scope_id)
     if command == "sync":
         return sync.sync(args.kag_db, args.profile, vault=args.vault, dry_run=args.dry_run,
-                         accept=args.accept, everything=args.all, forget_vault=args.forget_vault)
+                         accept=args.accept, everything=args.all, forget_vault=args.forget_vault,
+                         state_dir=getattr(args, "state_dir", None))
     if command == "kag-propose":
         items = json.loads(Path(args.file).read_text(encoding="utf-8"))
         return knowledge.propose(args.kag_db, items, args.scope_id)

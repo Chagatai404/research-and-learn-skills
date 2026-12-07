@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from runtime.kag import extract, retrieve, store, sync, transcribe  # noqa: E402
+from runtime.knowledge import store as profile_store  # noqa: E402
 
 
 def patch_scandir(folder):
@@ -215,7 +216,7 @@ class SyncTests(SyncCase):
         (self.note / "Lectures" / "week one.md").rename(self.note / "Lectures" / "inertia.md")
         report = self.run_sync()
         self.assertEqual(self.item(report, "unfiled_notes")["names"],
-                         ["00 Inbox/new.md", "FineNotes inbox/Page.notebook.md"])
+                         ["00 Inbox/new.md", "FineNotes inbox/Page.notebook.md", "quick idea.md"])
         self.assertEqual(self.item(report, "vault_folder_not_attached")["names"], ["CHEM101 Chemistry"])
         self.assertEqual(self.item(report, "vault_areas_not_indexed")["names"], ["04 Decisions"])
         self.assertEqual(len(self.item(report, "sync_conflicts")["names"]), 1)
@@ -645,6 +646,21 @@ class FirstRunAfterUpgradeTests(SafetyCase):
         self.run_sync()
         self.assertEqual(self.found("gyroscopes"), [str(locked.parent)])
         self.assertNotIn("still_open", self.run_sync())
+
+
+class LinkingTests(SafetyCase):
+    def test_linking_catches_up_without_a_file_change(self):
+        self.run_sync()
+        profile = self.base / "state" / "profile.sqlite3"
+        db = profile_store.open_store(profile, backup_dir=self.base / "backups")
+        try:
+            profile_store.admit_node(db, "concept", "mom", "momentum", "synthetic", "retrieval", [])
+            db.commit()
+        finally:
+            db.close()
+        self.assertNotIn("changes", self.run_sync(profile_db=profile))
+        with closing(sqlite3.connect(self.kag)) as index:
+            self.assertGreater(index.execute("SELECT count(*) FROM kag_mention").fetchone()[0], 0)
 
 
 class AcceptanceTests(SafetyCase):  # I2 and I3

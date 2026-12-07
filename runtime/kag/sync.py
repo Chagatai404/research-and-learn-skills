@@ -34,7 +34,7 @@ SCHEMA = (
 )
 # Repeated in full until they are settled, and never accepted.
 URGENT = {"folder_missing", "folder_replaced", "unreadable_folders", "source_failed", "sync_conflicts",
-          "vault_missing", "profile_unreadable"}
+          "vault_missing", "profile_unreadable", "unfinished_filing"}
 SHOWN = 5                  # names listed per group; the rest is a count
 MAX_ITEMS = 12             # decisions reported at once
 SEARCH_DEPTH = 3           # folder levels searched for a moved folder
@@ -44,7 +44,6 @@ VAULT_FILES = 20_000
 NOTE_BYTES = 2_000_000
 CLI = "python scripts/workspace.py"
 COURSES = "01 Projects"
-INBOXES = {"00 inbox", "finenotes inbox"}  # new notes wait here until they are filed
 UNINDEXED = {"90 templates", "99 archive", "99 attachments", "research and learn"}  # on purpose
 STUDY_SUFFIXES = {".md", ".pdf", ".docx", ".pptx", ".odt", ".tex", ".html", ".txt"}
 LINK = re.compile(r"(?<!\\)\[\[([^\[\]\n]+?)\]\]")
@@ -294,8 +293,10 @@ def _broken_links(vault, files, before):
     return broken, after
 
 
-def _inspect_vault(vault, sources, links):
+def _inspect_vault(vault, sources, links, first_use=None):
     """Decisions about the vault, and the link targets to remember."""
+    from runtime.workspace import filing
+
     files, unreadable = _vault_files(vault)
     roots = [Path(source["root"]).relative_to(vault).as_posix() for source in sources
              if Path(source["root"]).is_relative_to(vault)]
@@ -313,10 +314,10 @@ def _inspect_vault(vault, sources, links):
             continue
         elif any(part.casefold() in paths.HARD_DIRS for part in parts[:-1]):
             continue  # links to it work, but the index refuses such folders, so there is nothing to offer
-        elif len(parts) == 1:
-            continue
-        elif top in INBOXES or (top == COURSES.casefold() and len(parts) == 2):
+        elif filing.inbox_place(vault, relative, first_use):
             loose.add(relative)
+        elif len(parts) == 1 or top in filing.INBOXES:
+            continue  # the home note, and page files left in an inbox
         elif top == COURSES.casefold():
             unattached.add(parts[1])
         else:
@@ -330,7 +331,7 @@ def _inspect_vault(vault, sources, links):
                            "folder with the same scope ID."))
     if loose:
         items.append(_item("unfiled_notes", "vault", loose, "These notes are outside every course, project and topic.",
-                           "Find where each belongs (references/vault-structure.md) and propose the moves."))
+                           f"Run `{CLI} file auto`, then follow references/session-start.md."))
     if areas:
         items.append(_item("vault_areas_not_indexed", "vault", areas, "Notes in these vault folders are not searchable.",
                            f'Attach each with `{CLI} kag sources add "VAULT_FOLDER" --scope knowledge --id SCOPE_ID`, '
@@ -469,6 +470,11 @@ def _remembered(db, table):
     return known
 
 
+def kept_notes(db):
+    """Unfiled notes the user wants to keep where they are (``sync --accept``)."""
+    return _remembered(db, "sync_accepted").get(_item("unfiled_notes", "vault", (), "", "")["id"], set())
+
+
 def _accept(kag_db, items, ids):
     """Accept only names the user could have seen in an earlier report."""
     found = {item["id"]: item for item in items}
@@ -490,7 +496,7 @@ def _accept(kag_db, items, ids):
 
 
 def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), everything=False,
-         forget_vault=False):
+         forget_vault=False, state_dir=None):
     """Bring the index in step with the folders and report what needs the user's decision.
 
     An open item is described once, and again when something joins it. After that it is only
@@ -538,7 +544,7 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
             if profile is not None:
                 with closing(profile):
                     knowledge._tables(profile)
-                if events and not dry_run:
+                if not dry_run:  # cheap when nothing changed, and it catches up after an interruption
                     knowledge.link(kag_db, profile_db)
         except (OSError, sqlite3.Error, ValueError) as exc:
             profile_error = str(exc)
@@ -564,8 +570,15 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
                                f'Ask where it is, then run `{CLI} sync --vault "NEW_PATH"`. Wait if the drive is '
                                f"away. If it is gone for good, run `{CLI} sync --forget-vault`."))
         if vault:
-            found, links, unreadable_vault, vault_files = _inspect_vault(vault, sources, links)
+            from runtime.workspace import filing
+
+            journal = state_dir or filing.DEFAULT_STATE
+            if renamed and not dry_run:
+                filing.follow_vault(renamed, vault, journal)
+            found, links, unreadable_vault, vault_files = _inspect_vault(vault, sources, links,
+                                                                         filing.first_use(vault, journal))
             items += found
+            items[:0] = [_item(*parts) for parts in filing.sync_items(vault, journal)]
             unreadable.update(unreadable_vault)
         if unreadable:
             items.append(_item("unreadable_folders", "folders", unreadable, "These folders could not be checked.",

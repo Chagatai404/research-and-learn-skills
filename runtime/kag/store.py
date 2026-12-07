@@ -811,6 +811,8 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False,
 
 
 def _fold(text):
+    if text.isascii():
+        return text.lower()
     return "".join(char for char in unicodedata.normalize("NFD", text.casefold())
                    if unicodedata.category(char) != "Mn")
 

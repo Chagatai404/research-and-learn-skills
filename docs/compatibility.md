@@ -1,6 +1,6 @@
 # What has been tested
 
-Last updated 2026-12-06.
+Last updated 2026-12-08.
 
 | Area | Status | Detail |
 |---|---|---|
@@ -12,6 +12,7 @@ Last updated 2026-12-06.
 | Android tablet with FineNotes 3.0.0 and Syncthing | Tested once | Samsung tablet, one page: worksheet to tablet, writing and erasing, back to the PC, page image for grading |
 | Obsidian 1.15.1 on Windows | Partly tested | Generated pages, list queries and a route map opened. Sorting of longer lists was not checked |
 | Saved desktop layouts | Not automated | Arrange the panes once, then save them with Obsidian's Workspaces feature |
+| Filing a handwritten notebook | Automated tests only | Not yet tried with a notebook that is open on a real tablet. It moves only after you confirm that the tablet has synced, and it can be undone |
 | Sync delay on a tablet | Not measured | |
 | iPad | Not tested | |
 | Starting in Codex and continuing in Claude Code | Not tested end to end | Both use the same files and commands |

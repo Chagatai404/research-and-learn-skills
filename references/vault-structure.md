@@ -6,7 +6,7 @@ Agents and people writing notes in a Research & Learn vault follow this one stru
 
 | Folder | Holds | Template | Name pattern |
 |---|---|---|---|
-| `00 Inbox/` | Anything new that has no place yet. | any | any |
+| `00 Inbox/` | The place for anything new that still needs filing. | — | — |
 | `01 Projects/<CODE> <Course name>/` | One folder per course. | `Course` | `QC101 Quantum Computing` |
 | `…/<course>/<CODE> <Course name>.md` | The course's main note: syllabus, week map, assessments, links to everything below. | `Course` | same as the folder |
 | `…/<course>/Lectures/` | One note per lecture or syllabus week, in order. | `Lecture` | `QC101 03 Composite systems` |
@@ -14,9 +14,12 @@ Agents and people writing notes in a Research & Learn vault follow this one stru
 | `…/<course>/Handouts/` | Printable study handouts made from lectures (PDF, plus notes if any). | — | `QC101 Lecture 6 handout` |
 | `…/<course>/Sources/` | Original course files (PDFs, slides, recitations), named as the instructor named them, plus their source notes. Keep only files that notes link to or that you annotate on the tablet; originals stay in your course folders and are indexed in place. | `Source` | as received |
 | `01 Projects/<Project>/` | One folder per research or software project. | `Research Project` or `Project` | `AMS ECAL QML` |
-| `…/<project>/<Project>.md` | The project's main note: purpose, current state, questions, decisions. | — | same as the folder |
+| `…/<project>/<Project>.md` | The project's main note, with its purpose, current state, questions, decisions and repository list. | — | same as the folder |
+| `…/<project>/Repositories/` | One short note per repository with its purpose, folder and key documents. | — | repository name |
 | `…/<project>/Questions/`, `Experiments/` | Sustained research questions and approved experiments (research projects only). | `Research Project` sections | `RQ-001 …`, `EXP-001 …` |
-| `…/<project>/Sources/Papers/` | Papers the project's notes cite, grouped by theme. The full library stays in the project folder and is indexed in place. | `Paper` | as published |
+| `…/<project>/Sources/`, `Sources/Papers/` | Original project files, source notes and papers the project cites. The full library stays in its attached folder and is indexed in place. | `Source`, `Paper` | as received |
+| `…/<course or project>/Notebooks/` | FineNotes notebooks with their page sidecars. Keep a notebook's own folder if it has one. | — | as written |
+| `…/<course or project>/Notes/` | Personal notes that do not belong in a more specific folder. | — | as written |
 | `02 Knowledge/<Domain>/` | One canonical note per concept, reused by every course and project. | `Concept`, `Derivation` | `Lognormal Distribution` |
 | `03 Sources/Papers/`, `Books/`, `Documentation/` | What a source establishes, with its locator. No copies of the source text. | `Paper`, `Source` | `Author Year Short title` |
 | `04 Decisions/` | Verified decisions with their rationale. | `Decision` | `DEC-001 Short title` |
@@ -29,13 +32,15 @@ Agents and people writing notes in a Research & Learn vault follow this one stru
 
 Domains under `02 Knowledge/` are broad subjects: `Statistics`, `Physics`, `Quantum Computing`, `Machine Learning`, `Software Engineering`. Add a domain only when at least two concepts belong to it.
 
+Every course has `Lectures/`, `Topics/`, `Handouts/`, `Notes/`, `Notebooks/` and `Sources/`. Every project has `Notes/`, `Notebooks/` and `Sources/`. Repositories that belong to one project share the project's folder and ID. A repository name or alias in a new note only suggests the project.
+
 ## Properties
 
 Every note starts with flat YAML properties, so native Bases views can filter them. Do not use nested maps.
 
 | Property | Type | Used by | Meaning |
 |---|---|---|---|
-| `type` | text | all | `course`, `lecture`, `topic`, `project`, `research-project`, `concept`, `derivation`, `source`, `paper`, `decision`, `daily` |
+| `type` | text | all | `course`, `lecture`, `topic`, `project`, `research-project`, `concept`, `derivation`, `source`, `paper`, `decision`, `daily`, `note` |
 | `course` / `project` | text (quoted link) | lecture, topic, source, decision | `"[[QC101 Quantum Computing]]"` |
 | `domain` | text | concept, derivation | the `02 Knowledge` subfolder |
 | `status` | text | all except daily | `draft`, `active`, `complete`, `archived`; decisions use `proposed`, `accepted`, `superseded` |
@@ -47,6 +52,35 @@ Every note starts with flat YAML properties, so native Bases views can filter th
 
 The `rl_*` properties are reserved for notes generated under `Research and Learn/`.
 
+## Filing
+
+**Inbox places:** `00 Inbox/` and `FineNotes inbox/` at any depth, loose files directly in `01 Projects/`, a notebook alone in its own folder at the vault root, and files at the vault root. A root file, a root notebook or a loose file in `01 Projects/` counts only if it was created after filing was first used in this vault; older ones stay where they are. So does every note the user accepted with `sync --accept`, and after that first use `sync` no longer lists them.
+
+**What filing changes:** the file's place; missing `type` and `course` or `project` properties; and wiki links, embeds and canvas file cards that give the old full vault path. Nothing else. It never rewrites Markdown links.
+
+**What is certain:** a `course` or `project` property linking to an attached vault folder; a course code such as `QC101` or `MATH 120` in the file name or title; the folder name at the start of it, before ` - ` or `:` (`Ilimni - ideas`); a notebook's PDF background in one course folder; a `YYYY-MM-DD` file name; `type: decision`, `paper`, or `concept` with an existing domain. Anything else is a question.
+
+**Commands:**
+
+```
+python scripts/workspace.py file auto [--dry-run] [--offset N] [--tablet-synced]
+python scripts/workspace.py file move "SOURCE" "DEST_FOLDER" --reason "TEXT" [--name "NAME"] [--asked] [--tablet-synced] [--dry-run]
+python scripts/workspace.py file list [--limit N] [--offset N]
+python scripts/workspace.py file undo ID
+```
+
+**After `file auto`:**
+
+| Key | Do |
+|---|---|
+| `filed` | Report it. `python scripts/workspace.py file undo ID` puts a note back. It refuses, and changes nothing, if the filed file cannot be moved back. |
+| `undecided` | Use the title, excerpt and candidates, or read one page. When the place is clear, run `python scripts/workspace.py file move "SOURCE" "DEST_FOLDER" --reason "TEXT"` (add `--tablet-synced` for a notebook, after the confirmation below). Otherwise ask once. |
+| `returned: true` | It was filed before and came back. Leave it. Move it only if the user asks (`--asked`). |
+| `waiting` | The reason says why. Changed within 30 minutes, or today's daily note: leave it, a later run files it. A name clash: ask for another name and use `--name`. Links that would break, or a `.tex`, `.html` or referenced file: tell the user, and use `--asked` only if they want the move anyway. |
+| `ready_notebooks` | Ask the user to confirm that the tablet shows everything as synced and that they are not writing in these notebooks. Only after that, in the same session: `python scripts/workspace.py file auto --tablet-synced`. |
+| `undecided_total`, `waiting_total` | See the rest with `python scripts/workspace.py file auto --dry-run --offset 10` (then 20, and so on). |
+| `remaining` | The run stopped at its time or count limit. Run `python scripts/workspace.py file auto` again. |
+
 ## Writing rules
 
 - Link concepts with `[[wiki links]]` to the canonical `02 Knowledge` note. Use the full path only when two notes share a name. Inside a Markdown table, escape the alias pipe: `[[Note\|label]]`.
@@ -55,4 +89,4 @@ The `rl_*` properties are reserved for notes generated under `Research and Learn
 - Practice prompts follow `references/study-notes.md`. Graded attempts, rubrics and session bookkeeping belong in the learner profile, never in the note.
 - No secrets, tokens or credentials anywhere in the vault.
 - [Session start](session-start.md) describes how agents notice and handle notes the user adds, moves or deletes.
-- Do not mass-move or rename existing notes. Migrate a course to this layout only on request, with a manifest and backups.
+- Use `python scripts/workspace.py file` to file inbox notes and to make individual moves the user explicitly requests. Do not mass-move or rename existing notes. Migrate a course to this layout only on request, with a manifest and backups.

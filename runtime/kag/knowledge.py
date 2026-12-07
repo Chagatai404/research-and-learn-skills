@@ -196,12 +196,30 @@ def goal_targets(profile, goal, scope_id=None):
 # ---------------------------------------------------------------------------
 # Linking
 # ---------------------------------------------------------------------------
-def _fingerprint(chunks):
-    digest = hashlib.sha256()
-    for rowid, page, text in chunks:  # the row ID binds mentions to chunk identity
-        digest.update(f"{rowid}\0{page}\0{len(text)}\0".encode())
-        digest.update(text.encode("utf-8", "surrogatepass"))
-    return digest.hexdigest()
+def _find_mentions(db, phrases, wanted):
+    """Yield ``(node, chunk row, alias)`` for the wanted documents of each node.
+
+    The full-text index finds the few chunks that can contain a phrase. Selecting chunks by document
+    would read the whole table for each document.
+    """
+    columns = "SELECT rowid, document, page, text, locator FROM chunk"
+    if store._fts_enabled(db):
+        for node_id, names in phrases.items():
+            if names:
+                query = " OR ".join(sorted({'"' + " ".join(tokens) + '"' for tokens in names.values()}))
+                for row in db.execute(f"{columns} WHERE chunk MATCH ?", (query,)).fetchall():
+                    if row["document"] in wanted[node_id]:
+                        for alias in find_phrases(fold_tokens(row["text"]), names):
+                            yield node_id, row, alias
+        return
+    documents = set().union(*wanted.values()) if wanted else set()
+    for row in db.execute(f"{columns} ORDER BY rowid").fetchall() if documents else ():
+        if row["document"] in documents:
+            tokens = fold_tokens(row["text"])
+            for node_id, names in phrases.items():
+                if names and row["document"] in wanted[node_id]:
+                    for alias in find_phrases(tokens, names):
+                        yield node_id, row, alias
 
 
 def link(kag_db, profile_db, scope_id=None):
@@ -229,45 +247,37 @@ def link(kag_db, profile_db, scope_id=None):
                + (" AND s.scope_id = ?" if scope_id is not None else "") + " ORDER BY d.id")
         documents = [row[0] for row in db.execute(sql, (scope_id,) if scope_id is not None else ())]
         stats["documents"] = len(documents)
+        # Every change of a document's chunk rows removes its state (store.invalidate_links), so a
+        # document that still has one needs work only for nodes that changed since.
+        states = dict(db.execute("SELECT document, nodes FROM kag_link_state").fetchall())
+        plans, wanted, relinked = {}, {}, []
         for document in documents:
-            chunks = [(row["rowid"], row["page"], row["text"], row["locator"]) for row in db.execute(
-                "SELECT rowid, page, text, locator FROM chunk WHERE document = ? ORDER BY page, rowid",
-                (document,))]
-            fingerprint = _fingerprint([c[:3] for c in chunks])
-            state = db.execute("SELECT fingerprint, nodes FROM kag_link_state WHERE document = ?",
-                               (document,)).fetchone()
-            if state is not None and state["fingerprint"] == fingerprint:
-                known = json.loads(state["nodes"])
-                todo = {n for n, sig in current.items() if known.get(n) != sig}
-                stale = todo | (set(known) - set(current))
-                if not stale:
-                    continue
-            else:
-                todo, stale = set(current), None
-            if stale is None:
+            saved = states.get(document)
+            if saved not in plans:
+                known = json.loads(saved) if saved is not None else {}
+                todo = {node for node, sig in current.items() if known.get(node) != sig}
+                plans[saved] = todo, todo | (set(known) - set(current))
+            todo, stale = plans[saved]
+            if saved is None:
                 stats["mentions_removed"] += db.execute(
                     "DELETE FROM kag_mention WHERE document = ?", (document,)).rowcount
-            else:
-                for node_id in stale:
-                    stats["mentions_removed"] += db.execute(
-                        "DELETE FROM kag_mention WHERE document = ? AND node = ?",
-                        (document, node_id)).rowcount
-            if todo:
-                tokenised = [(rowid, page, fold_tokens(text), locator)
-                             for rowid, page, text, locator in chunks]
-                for node_id in sorted(todo):
-                    phrases = nodes[node_id]["phrases"]
-                    if not phrases:
-                        continue
-                    for rowid, page, tokens, locator in tokenised:
-                        for alias in find_phrases(tokens, phrases):
-                            stats["mentions_added"] += db.execute(
-                                "INSERT OR IGNORE INTO kag_mention VALUES (?,?,?,?,?,?)",
-                                (node_id, document, page, rowid, locator, alias)).rowcount
-            stats["relinked_documents"] += 1
+            elif not stale:
+                continue
+            for node_id in stale if saved is not None else ():
+                stats["mentions_removed"] += db.execute(
+                    "DELETE FROM kag_mention WHERE document = ? AND node = ?", (document, node_id)).rowcount
+            for node_id in todo:
+                wanted.setdefault(node_id, set()).add(document)
+            relinked.append(document)
             stats["relinked_nodes"] += len(todo)
-            db.execute("INSERT OR REPLACE INTO kag_link_state VALUES (?,?,?)",
-                       (document, fingerprint, json.dumps(current, sort_keys=True)))
+        stats["relinked_documents"] = len(relinked)
+        for node_id, row, alias in _find_mentions(db, {key: nodes[key]["phrases"] for key in sorted(wanted)}, wanted):
+            stats["mentions_added"] += db.execute(
+                "INSERT OR IGNORE INTO kag_mention VALUES (?,?,?,?,?,?)",
+                (node_id, row["document"], row["page"], row["rowid"], row["locator"], alias)).rowcount
+        state = json.dumps(current, sort_keys=True)
+        db.executemany("INSERT OR REPLACE INTO kag_link_state VALUES (?, 'rows', ?)",
+                       ((document, state) for document in relinked))
         if scope_id is None:
             marks = ",".join("?" * len(current)) or "''"
             stats["mentions_removed"] += db.execute(

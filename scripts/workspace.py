@@ -178,9 +178,45 @@ def build_parser():
     if commands is not None:
         commands.add_commands(sub)
     from runtime.kag import commands as kag_commands, knowledge_commands
+    from runtime.workspace import filing
     kag_commands.add_commands(sub)
     knowledge_commands.add_commands(sub)
+    sub.choices["sync"].add_argument("--state-dir", type=Path, help="Filing journal directory")
+    _add_filing(sub, filing)
     return parser
+
+
+def _add_filing(sub, filing):
+    from runtime.kag.store import DEFAULT_DB as KAG_DB
+
+    def options(parser, *, command=False):
+        parser.add_argument("--vault", type=Path, default=None if command else argparse.SUPPRESS)
+        parser.add_argument("--kag-db", type=Path, default=KAG_DB if command else argparse.SUPPRESS)
+        parser.add_argument("--state-dir", type=Path, default=filing.DEFAULT_STATE if command else argparse.SUPPRESS)
+
+    parent = sub.add_parser("file", help="Organize vault notes with recoverable moves")
+    options(parent, command=True)
+    actions = parent.add_subparsers(dest="action", required=True)
+    auto = actions.add_parser("auto", help="File inbox notes with one clear destination")
+    auto.add_argument("--offset", type=int, default=0, help="Page through undecided and waiting notes")
+    move = actions.add_parser("move", help="File one note to a canonical folder")
+    move.add_argument("source")
+    move.add_argument("dest_folder")
+    move.add_argument("--reason", required=True)
+    move.add_argument("--name")
+    move.add_argument("--asked", action="store_true", help="The user explicitly asked for this move")
+    for parser in (auto, move):
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--tablet-synced", action="store_true",
+                            help="The user confirmed that the tablet is synced and these notebooks are closed")
+        options(parser)
+    listing = actions.add_parser("list", help="List recent filing receipts")
+    listing.add_argument("--limit", type=int, default=filing.PAGE)
+    listing.add_argument("--offset", type=int, default=0)
+    options(listing)
+    undo = actions.add_parser("undo", help="Put one filed note back")
+    undo.add_argument("id")
+    options(undo)
 
 
 def _copy_profile(source, destination):
@@ -329,6 +365,9 @@ def main(argv=None):
         if args.cmd == "kag":
             from runtime.kag import commands as kag_commands
             result = kag_commands.dispatch(args)
+        elif args.cmd == "file":
+            from runtime.workspace import filing
+            result = filing.dispatch(args)
         elif args.cmd in ("retrieve", "kag-link", "kag-propose", "sync"):
             from runtime.kag import knowledge_commands
             result = knowledge_commands.dispatch(args)
