@@ -198,6 +198,7 @@ def _add_filing(sub, filing):
     options(parent, command=True)
     actions = parent.add_subparsers(dest="action", required=True)
     auto = actions.add_parser("auto", help="File inbox notes with one clear destination")
+    auto.add_argument("--offset", type=int, default=0, help="Page through undecided and waiting notes")
     move = actions.add_parser("move", help="File one note to a canonical folder")
     move.add_argument("source")
     move.add_argument("dest_folder")
@@ -206,14 +207,16 @@ def _add_filing(sub, filing):
     move.add_argument("--asked", action="store_true", help="The user explicitly asked for this move")
     for parser in (auto, move):
         parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--tablet-synced", action="store_true",
+                            help="The user confirmed that the tablet is synced and these notebooks are closed")
         options(parser)
     listing = actions.add_parser("list", help="List recent filing receipts")
-    listing.add_argument("--limit", type=int, default=filing.SHOWN)
+    listing.add_argument("--limit", type=int, default=filing.PAGE)
+    listing.add_argument("--offset", type=int, default=0)
     options(listing)
-    for action in ("undo", "reunite"):
-        parser = actions.add_parser(action)
-        parser.add_argument("id")
-        options(parser)
+    undo = actions.add_parser("undo", help="Put one filed note back")
+    undo.add_argument("id")
+    options(undo)
 
 
 def _copy_profile(source, destination):
@@ -365,12 +368,7 @@ def main(argv=None):
         elif args.cmd == "file":
             from runtime.workspace import filing
             result = filing.dispatch(args)
-        elif args.cmd == "sync":
-            from runtime.kag.sync import sync
-            result = sync(args.kag_db, args.profile, vault=args.vault, dry_run=args.dry_run,
-                          confirm_removals=args.confirm_removals, accept=args.accept, everything=args.all,
-                          state_dir=args.state_dir)
-        elif args.cmd in ("retrieve", "kag-link", "kag-propose"):
+        elif args.cmd in ("retrieve", "kag-link", "kag-propose", "sync"):
             from runtime.kag import knowledge_commands
             result = knowledge_commands.dispatch(args)
         elif args.cmd == "project" and getattr(args, "projection", None):

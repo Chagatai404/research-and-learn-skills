@@ -1,7 +1,9 @@
-"""File user material in the vault with a write-ahead, per-vault undo journal."""
+"""File user material in the vault with a write-ahead, per-vault undo journal.
+
+Strict on purpose: an undecided note costs one question, a wrong or damaging move costs trust.
+"""
 
 import fnmatch
-import hashlib
 import json
 import os
 import posixpath
@@ -13,29 +15,38 @@ import unicodedata
 import uuid
 import zlib
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import date
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 from runtime.contracts import GENERATED_ROOT, STATE_DIR_NAME
 from runtime.documents import finenotes, snapshot
 from runtime.documents._limits import CaptureBudget, MAX_NOTE_FILE_BYTES
-from runtime.documents._paths import _at, _parent, _same_path, check_node, make_dirs, read_stable
+from runtime.documents._paths import check_node, make_dirs, read_stable
 from runtime.kag import paths as kag_paths
 
 from . import vault
+from .filing_io import _clean_edit, _edit_temporary, _hash, _identity, _info, _replace_edit, _stamp, _transfer, _unlink
+from .filing_text import (FRONT, SCHEME, TARGET, _add_properties, _drop_properties, _encode, _mask, _properties,
+                          _rewrite, _scalar, _suffix, _targets, _text)
 from .receipts import RECEIPT_ID
 
 DEFAULT_STATE = Path(os.getenv("RESEARCH_LEARN_FILING_STATE") or Path.home() / STATE_DIR_NAME / "filing")
+COMMAND = "python scripts/workspace.py file"
 PROJECTS = "01 Projects"
 INBOXES = {"00 inbox", "finenotes inbox"}
 NOTEBOOK = ".notebook.md"
 HOLD_SECONDS = 30 * 60
-SHOWN = 5
+TIME_LIMIT = 60  # seconds; stop between moves so that a caller's timeout never lands inside one
+MAX_FILED = 50
+PAGE = 10
+LONG_TEXT = 200  # shorter notes are too alike to be recognised by their content
 OFFICE = {".pdf", ".doc", ".docx", ".odt", ".rtf", ".ppt", ".pptx", ".odp", ".xls", ".xlsx", ".ods"}
 STUDY = OFFICE | {".md", ".tex", ".html", ".txt"}
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".heic", ".avif", ".tiff"}
+LINKING = {".md", ".canvas"}
 PROTECTED = {"90 templates", "99 archive", "99 attachments", "templates", "archive", "attachments",
              GENERATED_ROOT.casefold()} | kag_paths.HARD_DIRS
 TRANSIENT = (".syncthing.*", "~syncthing~*", "*.sync-conflict-*")
@@ -43,11 +54,9 @@ GLOBAL_FOLDERS = {"03 Sources/Papers", "03 Sources/Books", "03 Sources/Documenta
 SCOPED_FOLDERS = {"Lectures", "Topics", "Handouts", "Sources", "Notebooks", "Notes"}
 PROJECT_FOLDERS = {"Questions", "Experiments", "Repositories", "Sources/Papers"}
 TYPED_FOLDERS = {"lecture": "Lectures", "topic": "Topics", "source": "Sources"}
-FRONT = re.compile(r"\A---[ \t]*\r?\n(?P<rows>.*?)^(?P<close>---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.M | re.S)
-ROW = re.compile(r'''^(?P<indent> *)(?P<key>[^\s:'"#][^:\r\n]*|"[^"\r\n]+"|'[^'\r\n]+'):[ \t]*(?P<value>[^\r\n]*)''', re.M)
-SCALAR = re.compile(r'''("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\r\n]*?)(?:[ \t]+#.*)?\s*$''')
-LIST_ITEM = re.compile(r'''"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s,\[\]'\"][^,\[\]]*''')
 
+
+# --- names and places --------------------------------------------------------------------------
 
 def _key(text):
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
@@ -69,26 +78,40 @@ def _notebook(relative):
     return relative.casefold().endswith(NOTEBOOK)
 
 
+def _stem(relative):
+    """The name a short link uses: without `.md`, but with any other extension."""
+    return _key(posixpath.basename(relative)).removesuffix(".md")
+
+
 def _standalone(anchor):
-    if not _notebook(anchor.name):
+    """Whether a notebook is the only thing in its folder."""
+    if not _notebook(anchor.name) or _key(anchor.parent.name) in INBOXES:
         return False
-    if _key(anchor.parent.name) in INBOXES:
-        return False
-    for path in anchor.parent.iterdir():
-        if path != anchor:
-            if path.name != "Pages" or not vault.checked(path).is_dir():
-                return False
-    return True
+    return all(path == anchor or path.name == "Pages" and vault.checked(path).is_dir()
+               for path in anchor.parent.iterdir())
 
 
-def inbox_place(root, relative):
-    """Whether a vault-relative file is in one of the user's filing inboxes."""
+def _born_since(path, first):
+    """Whether a root file was created after filing was first used in this vault."""
+    info = check_node(path)
+    if not info or _key(path.name) in first["names"] or _identity(info) in first["identities"]:
+        return False
+    born = getattr(info, "st_birthtime", None)
+    born = born * 10**9 if born else info.st_ctime_ns if os.name == "nt" else info.st_mtime_ns
+    return born >= first["at"] - 2 * 10**9  # file clocks are coarser than time_ns
+
+
+def inbox_place(root, relative, first=None):
+    """Whether a vault-relative file is in one of the user's filing inboxes.
+
+    With the record of the first use, an older file at the vault root is not.
+    """
     parts = PurePosixPath(relative).parts
     if not parts or any(_protected(part) for part in parts) or "pages" in map(_key, parts[:-1]):
         return False
     top = _key(parts[0])
     if len(parts) == 1:
-        return top != "home.md"
+        return top != "home.md" and (first is None or _born_since(Path(root) / relative, first))
     if top in INBOXES or (len(parts) == 2 and top == PROJECTS.casefold()):
         return True
     canonical = {PROJECTS.casefold(), "02 knowledge", "03 sources", "04 decisions", "05 daily"}
@@ -100,406 +123,138 @@ def inbox_place(root, relative):
     return False
 
 
-def _relative(root, value):
-    path = Path(value)
-    relative = path.relative_to(root).as_posix() if path.is_absolute() else os.fspath(value).replace("\\", "/")
-    vault.within(root, relative)
-    return relative
-
-
-def _identity(info):
-    return [info.st_dev, info.st_ino] if info and info.st_ino else None
-
-
-def _stamp(path):
-    info = check_node(path)
-    if info is None or not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"Expected a regular file: {path.name}")
-    return _identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def _hash(path):
-    if check_node(path) is None:
-        return None
-    before = _stamp(path)
-    with path.open("rb") as handle:
-        if _identity(os.fstat(handle.fileno())) != before[0]:
-            raise ValueError(f"File identity changed: {path.name}")
-        checksum = hashlib.file_digest(handle, "sha256").hexdigest()
-    if before != _stamp(path):
-        raise ValueError(f"File changed during read: {path.name}")
-    return checksum
-
-
-def _info(path):
-    before = _stamp(path)
-    result = {"before": _hash(path), "identity": before[0]}
-    if before != _stamp(path):
-        raise ValueError(f"File changed during read: {path.name}")
-    return result
-
-
-def _text(content):
-    return content.decode("utf-8-sig")
-
-
-def _encode(text, before):
-    return (b"\xef\xbb\xbf" if before.startswith(b"\xef\xbb\xbf") else b"") + text.encode("utf-8")
-
-
-def _scalar(written):
-    match = SCALAR.fullmatch(written)
-    value = match[1].strip() if match else ""
-    if value.startswith('"') and value.endswith('"'):
-        return value[1:-1].replace('\\"', '"').replace('\\\\', '\\')
-    if value.startswith("'") and value.endswith("'"):
-        return value[1:-1].replace("''", "'")
-    return value
-
-
-def _properties(text):
-    front = FRONT.match(text)
-    result = {}
-    rows = list(ROW.finditer(front["rows"])) if front else []
-    indent = min((row["indent"] for row in rows), default="")
-    for row in rows:
-        if row["indent"] != indent:
-            continue
-        key = row["key"].strip().strip("'\"")
-        result[key] = _scalar(row["value"]) if key not in result else ""
-    return front, result
-
-
-def _aliases(front, properties):
-    if not front or "aliases" not in properties:
-        return set()
-    value = properties["aliases"]
-    if value.startswith("[") and value.endswith("]"):
-        return {alias for item in LIST_ITEM.finditer(value[1:-1]) if (alias := _scalar(item[0]))}
-    if value:
-        return {value}
-    rows = front["rows"]
-    for row in ROW.finditer(rows):
-        if row["key"].strip().strip("'\"") == "aliases":
-            aliases = set()
-            for line in rows[row.end():].splitlines():
-                if not line.strip() or line.lstrip().startswith("#"):
-                    continue
-                item = re.match(r"( *)-[ \t]+(.+)", line)
-                if not item or len(item[1]) < len(row["indent"]):
-                    break
-                if alias := _scalar(item[2]):
-                    aliases.add(alias)
-            return aliases
-    return set()
-
-
-def _add_properties(text, additions):
-    front, existing = _properties(text)
-    additions = [(key, value) for key, value in additions if key not in existing]
-    if not additions:
-        return text
-    if not front and re.match(r"\A---[ \t]*\r?\n", text):
-        raise ValueError("Unclosed frontmatter")
-    if front and re.search(r"^(?!\s*#)\s*[\[{]", front["rows"], re.M):
-        raise ValueError("Filing needs block-style YAML properties to add missing properties")
-    newline = "\r\n" if "\r\n" in text else "\n"
-    indent = min((row["indent"] for row in ROW.finditer(front["rows"])), default="") if front else ""
-    rows = "".join(f"{indent}{key}: {value}{newline}" for key, value in additions)
-    if front:
-        end = front.start("close")
-        return text[:end] + rows + text[end:]
-    return f"---{newline}{rows}---{newline}{text}"
-
-
-def _note_name(path):
-    return path.name[:-len(NOTEBOOK)] if _notebook(path.name) else path.stem
-
-
-def _title(path, text, properties):
-    title = properties.get("title") or ""
-    front = FRONT.match(text)
-    if not title:
-        heading = re.search(r"^ {0,3}#[ \t]+([^\r\n]+)", _code_mask(text[front.end():] if front else text), re.M)
-        title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[1]).strip() if heading else ""
-    return title or _note_name(path)
-
-
-def _walk(root, *, strict=False):
-    """Walk without following reparse points. Sidecars are visible to link resolution."""
-    pending = [root]
-    while pending:
-        folder = pending.pop()
-        try:
-            vault.checked(folder)
-        except ValueError:
-            if strict:
-                raise
-            continue
-        for path in sorted(folder.iterdir(), reverse=True):
-            if _protected(path.name) and not strict:
-                continue
-            try:
-                info = check_node(path)
-            except ValueError:
-                if strict:
-                    raise
-                continue
-            if info is None:
-                continue
-            if _hidden(info):
-                if strict:
-                    raise ValueError(f"Notebook unit contains a hidden path: {path.name}")
-                continue
-            if stat.S_ISDIR(info.st_mode):
-                yield path, True
-                pending.append(path)
-            elif stat.S_ISREG(info.st_mode):
-                yield path, False
-            elif strict:
-                raise ValueError(f"Unsupported notebook path: {path.name}")
-
-
 def _candidate_file(relative):
     parts = PurePosixPath(relative).parts
     name = parts[-1]
     return (not any(_protected(part) for part in parts) and "pages" not in map(_key, parts[:-1])
-            and not _transient(name) and PurePosixPath(name).suffix.casefold() in STUDY | IMAGES
+            and not _transient(name) and _suffix(name) in STUDY | IMAGES
             and not any(fnmatch.fnmatchcase(_key(name), pattern) for pattern in kag_paths.HARD_FILES))
 
 
-def _same_word(text, token):
-    def word(char):
-        return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
-
-    text, token = _key(text), _key(token)
-    return any((start == 0 or not word(text[start - 1])) and (end == len(text) or not word(text[end]))
-               for start, end in (match.span() for match in re.finditer(re.escape(token), text)))
+def _check_temps(folder):
+    if any(_transient(path.name) for path in folder.iterdir()):
+        raise ValueError(f"Syncthing temporary or conflict file in {folder.name}")
 
 
-def _scope_folder(base, kind, path):
-    folder = TYPED_FOLDERS.get(kind)
-    if not folder:
-        folder = "Notebooks" if _notebook(path.name) else "Sources" if path.suffix.casefold() in OFFICE else "Notes"
-    return f"{base}/{folder}"
+def _quiet(path):
+    stamp = _stamp(path)
+    if max(stamp[2:]) > time.time_ns() - HOLD_SECONDS * 10**9:
+        raise ValueError(f"Changed or arrived within 30 minutes: {path.name}")
+    return stamp
 
 
-def _signals(scopes, codes, repositories, domains, path, title, properties, body, backgrounds):
-    matches, candidates = defaultdict(set), set()
-    uncertain = False
-    kind = _key(properties.get("type", ""))
-    for prop in ("course", "project"):
-        if prop not in properties:
-            continue
-        link = re.fullmatch(r"\[\[([^\[\]#|]+)(?:\\?\|[^\[\]]*)?\]\]", properties[prop])
-        target = _key(link[1].strip(" /\\").replace("\\", "/")).removesuffix(".md") if link else ""
-        found = [base for base, (scope, _) in scopes.items() if scope == prop and target in
-                 {_key(base), _key(PurePosixPath(base).name), _key(f"{base}/{PurePosixPath(base).name}")}]
-        uncertain |= not found
-        for base in found:
-            matches[_scope_folder(base, kind, path)].add(f"{prop} property")
-    filename = _note_name(path)
-    for base, (scope, scope_id) in scopes.items():
-        name = PurePosixPath(base).name
-        tokens = {name, scope_id} | codes.get(base, set())
-        folder = _scope_folder(base, kind, path)
-        if any(_same_word(label, token) for token in tokens if token for label in (filename, title)):
-            matches[folder].add(f"{scope} name or ID in title or filename")
-        repo_names = repositories.get(base, set())
-        if any(_same_word(title, name) for name in repo_names):
-            matches[folder].add("repository name or alias in title")
-        if scope == "course" and any(_key(link).startswith(_key(base) + "/") for link in backgrounds):
-            matches[folder].add("PDF background in course folder")
-        if any(_same_word(body, token) for token in tokens | repo_names if token):
-            candidates.add(folder)
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.stem):
-        try:
-            date.fromisoformat(path.stem)
-        except ValueError:
-            pass
-        else:
-            matches["05 Daily"].add("date filename")
-    if kind in {"decision", "paper"}:
-        matches["04 Decisions" if kind == "decision" else "03 Sources/Papers"].add(f"type: {kind}")
-    if kind == "concept":
-        domain = domains.get(_key(properties.get("domain", "")))
-        if domain:
-            matches[domain].add("concept domain")
-        else:
-            uncertain = True
-    return matches, sorted(candidates | matches.keys()), uncertain
+# --- links -------------------------------------------------------------------------------------
 
 
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
-INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|%%.*?%%|<!--.*?-->", re.S)
-YAML_COMMENT = re.compile(r'''(?<!\S)(\#[^\r\n]*)|"(?:[^"\\]|\\.)*"|'(?:[^']|'')*' ''', re.X)
-LINKS = re.compile(
-    r"(?<!\\)\[\[(?P<wiki>[^\[\]\r\n]+)\]\]"
-    r"|(?<!\\)\[(?:\\.|[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]\([ \t]*"
-    r"(?:<(?P<angled>[^<>\r\n]*)>|(?P<markdown>(?:\\.|[^\s()\\]|\([^()\r\n]*\))*))"
-    r"(?=[\s)])"
-    r"|^ {0,3}\[[^\[\]\r\n]+\]:[ \t]*"
-    r"(?:<(?P<ref_angled>[^<>\r\n]*)>|(?P<reference>[^\s<>]+))", re.M)
-JSON_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[{}\[\]:]')
+class Snapshot:
+    """The vault as listed once per run, with each text read at most once; moves keep it current."""
+
+    def __init__(self, root):
+        self.root = root
+        self.files, self.names, self._texts, self._assets = {}, defaultdict(set), {}, None
+        pending = [("", root)]
+        while pending:
+            prefix, folder = pending.pop()
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.name.startswith(".") or entry.name.casefold() in kag_paths.HARD_DIRS:
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        attributes = getattr(info, "st_file_attributes", 0)
+                        if attributes & (stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_HIDDEN):
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            pending.append((f"{prefix}{entry.name}/", entry.path))
+                        elif stat.S_ISREG(info.st_mode):
+                            self._add(prefix + entry.name)
+            except OSError:
+                continue
+
+    def _add(self, relative):
+        self.files[_key(relative)] = relative
+        for name in (_key(posixpath.basename(relative)), _stem(relative)):
+            self.names[name].add(relative)
+
+    def moved(self, moves, edited):
+        for old, new in moves.items():
+            self.files.pop(_key(old), None)
+            for name in (_key(posixpath.basename(old)), _stem(old)):
+                self.names[name].discard(old)
+            self._add(new)
+        for relative in (*moves, *moves.values(), *edited):
+            self._texts.pop(relative, None)
+
+    def _read(self, relative):
+        """The searchable form of a text file. Files that cannot contain a link are left out cheaply."""
+        data = b""
+        if "pages" not in map(_key, relative.split("/")[:-1]):
+            try:
+                data = (self.root / relative).read_bytes()
+            except OSError:
+                pass
+        if _suffix(relative) in LINKING and not any(
+                mark in data for mark in (b"[[", b"](", b"]:", b'"file"', b"src=", b"href=")):
+            data = b""
+        text = data.decode("utf-8", "replace")
+        if "%" in text:  # both forms: a name may itself contain a percent escape
+            text += " " + unquote(text)
+        return _key(text)
+
+    def mentioning(self, words, suffixes=LINKING):
+        words = [_key(word) for word in words]
+        wanted = [relative for relative in self.files.values() if _suffix(relative) in suffixes]
+        if missing := [relative for relative in wanted if relative not in self._texts]:
+            with ThreadPoolExecutor(8) as pool:  # a virus scanner delays each first read
+                self._texts.update(zip(missing, pool.map(self._read, missing)))
+        return sorted(relative for relative in wanted if any(word in self._texts[relative] for word in words))
+
+    def resolve(self, target, owner, moves={}):
+        """The files a link in `owner` can mean, as Obsidian looks them up, once `moves` are made."""
+        target = target.strip()
+        if not target or target.startswith("//") or SCHEME.match(target):
+            return frozenset()
+        gone = {_key(old) for old in moves}
+        added = {_key(new): new for new in moves.values()}
+        beside = posixpath.normpath(posixpath.join(posixpath.dirname(owner), target))
+        rooted = target.startswith("/")
+        relative = target.startswith(("./", "../"))
+        for path in [target.lstrip("/")] if rooted else [beside] if relative else [beside, target]:
+            for key in (_key(path), _key(path) + ".md"):
+                if key in added or key not in gone and key in self.files:
+                    return frozenset([added.get(key) or self.files[key]])
+        if rooted or relative:
+            return frozenset()
+        tail = _key(target)
+        base = tail.rsplit("/", 1)[-1]
+        pool = [path for path in self.names.get(base, ()) if _key(path) not in gone]
+        pool += [new for new in moves.values() if base in (_key(posixpath.basename(new)), _stem(new))]
+        return frozenset(path for path in pool for key in (_key(path), _key(path).removesuffix(".md"))
+                         if key == tail or key.endswith("/" + tail))
+
+    def assets(self):
+        """Paths that FineNotes notebooks refer to, and whether any notebook could not be read."""
+        if self._assets is None:
+            found, unreadable = set(), False
+            for anchor in filter(_notebook, list(self.files.values())):
+                try:
+                    budget = CaptureBudget()
+                    record, label = _payload(vault.within(self.root, anchor), "goodobsidian", budget)
+                    found.update(map(_key, _asset_refs(record)))
+                    for path in _owned_paths(self.root, self.root / anchor, label)[1]:
+                        match = finenotes._DEVICE_FILE.fullmatch(path.name)
+                        if match:
+                            kind = "finenotes-meta" if match[1] == "_meta" else "finenotes-page"
+                            found.update(map(_key, _asset_refs(_payload(path, kind, budget)[0])))
+                        elif path.suffix.casefold() == ".md" and not _transient(path.name):
+                            unreadable = True
+                except (OSError, ValueError, zlib.error):
+                    unreadable = True
+            self._assets = found, unreadable
+        return self._assets
 
 
-def _blank(text):
-    return re.sub(r"[^\r\n]", " ", text)
-
-
-def _code_mask(text):
-    """Hide comments and code without changing any offsets in the source."""
-    lines, fence, paragraph = [], None, False
-    front = FRONT.match(text)
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        payload = re.sub(r"^(?: {0,3}> ?)+", "", line)
-        mark = FENCE.match(payload)
-        if front and offset < front.end():
-            lines.append(YAML_COMMENT.sub(lambda token: _blank(token[0]) if token[1] else token[0], line))
-        elif fence:
-            if mark and mark[1][0] == fence[0] and len(mark[1]) >= len(fence) and not mark[2].strip():
-                fence = None
-            lines.append(_blank(line))
-        elif mark:
-            fence = mark[1]
-            lines.append(_blank(line))
-            paragraph = False
-        elif not paragraph and payload.startswith(("    ", "\t")):
-            lines.append(_blank(line))
-        else:
-            lines.append(line)
-            paragraph = bool(payload.strip())
-        offset += len(line)
-    return INLINE_CODE.sub(lambda match: _blank(match[0]), "".join(lines))
-
-
-def _without_md(path):
-    return path[:-3] if path.casefold().endswith(".md") else path
-
-
-class LinkIndex:
-    def __init__(self, files):
-        self.files = {_key(relative): relative for relative in files}
-        self.wiki = defaultdict(set)
-        for relative in files:
-            parts = relative.split("/")
-            for start in range(len(parts)):
-                suffix = _key("/".join(parts[start:]))
-                self.wiki[suffix].add(relative)
-                self.wiki[_without_md(suffix)].add(relative)
-
-    def resolve(self, target, owner, *, wiki):
-        if wiki and not target.startswith(("./", "../", "/")):
-            key = _key(target)
-            if "/" in key and (exact := self.files.get(key) or self.files.get(key + ".md")):
-                return exact
-            candidates = self.wiki[key]
-            return next(iter(candidates)) if len(candidates) == 1 else None
-        full = _local_target(target, owner)
-        return self.files.get(_key(full)) or self.files.get(_key(full + ".md"))
-
-
-def _local_target(target, owner):
-    if target.startswith("/"):
-        return posixpath.normpath(target.lstrip("/"))
-    return posixpath.normpath(posixpath.join(posixpath.dirname(owner), target))
-
-
-def _link_target(written, owner, relocated, before, after, moves, *, wiki=False, angled=False):
-    if wiki:
-        target = re.split(r"\\?\||#", written, maxsplit=1)[0]
-        suffix = written[len(target):]
-    else:
-        target, end, tail = written.partition("#")
-        suffix = end + tail
-    trimmed = target.strip()
-    decoded = unquote(trimmed if wiki else re.sub(r"\\([\\ ()])", r"\1", trimmed))
-    if not decoded or decoded.startswith("//") or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", decoded):
-        return written
-    old = before.resolve(decoded, owner, wiki=wiki)
-    wanted = moves.get(old, old)
-    if after.resolve(decoded, relocated, wiki=wiki) == wanted and wanted is not None:
-        return written
-    if old not in moves and (relocated == owner or wiki and not decoded.startswith(("./", "../"))):
-        return written
-    if wanted is None:
-        if wiki or decoded.startswith("/"):
-            return written
-        wanted = _local_target(decoded, owner)
-    if (wiki or old is not None) and not decoded.casefold().endswith(".md"):
-        wanted = _without_md(wanted)
-    if decoded.startswith("/"):
-        target_path = "/" + wanted
-    elif wiki and not decoded.startswith(("./", "../")):
-        short = posixpath.basename(wanted)
-        target_path = short if "/" not in decoded and after.resolve(short, relocated, wiki=True) == moves.get(old, old) else wanted
-    else:
-        target_path = posixpath.relpath(wanted, posixpath.dirname(relocated) or ".")
-        if decoded.startswith("./") and not target_path.startswith("../"):
-            target_path = "./" + target_path
-    if not wiki and (not angled or "%" in trimmed):
-        target_path = quote(target_path, safe="/!$&'*+,-.;=@_~")
-    return target[:len(target) - len(target.lstrip())] + target_path + target[len(target.rstrip()):] + suffix
-
-
-def _replacements(text, edits):
-    pieces = []
-    offset = 0
-    for start, end, replacement in edits:
-        pieces.extend((text[offset:start], replacement))
-        offset = end
-    return "".join([*pieces, text[offset:]])
-
-
-def _markdown(text, owner, before, after, moves):
-    relocated = moves.get(owner, owner)
-    edits = []
-    for match in LINKS.finditer(_code_mask(text)):
-        group = match.lastgroup
-        start, end = match.span(group)
-        written = text[start:end]
-        changed = _link_target(written, owner, relocated, before, after, moves, wiki=group == "wiki",
-                               angled=group in {"angled", "ref_angled"})
-        if changed != written:
-            edits.append((start, end, changed))
-    return _replacements(text, edits)
-
-
-def _canvas(text, moves):
-    """Patch only string values in Canvas file nodes, preserving other bytes."""
-    try:
-        document = json.loads(text)
-    except (ValueError, RecursionError):
-        return text
-    if not isinstance(document, dict) or not isinstance(document.get("nodes"), list):
-        return text
-    moved = {_key(relative): target for relative, target in moves.items()}
-    edits, depth, nodes_depth, properties = [], 0, None, {}
-    tokens = list(JSON_TOKEN.finditer(text))
-    for index, token in enumerate(tokens):
-        value = token[0]
-        if value == '"nodes"' and depth == 1 and [entry[0] for entry in tokens[index+1:index+3]] == [":", "["]:
-            nodes_depth = depth + 1
-        if value in {"{", "["}:
-            depth += 1
-            if nodes_depth and depth == nodes_depth + 1:
-                properties = {}
-        elif value in {"}", "]"}:
-            if depth == nodes_depth:
-                nodes_depth = None
-            elif nodes_depth and depth == nodes_depth + 1 and properties.get('"type"') == '"file"' and '"file"' in properties:
-                field = properties['"file"']
-                target = moved.get(_key(json.loads(field[0])))
-                if target:
-                    edits.append((field.start(), field.end(), json.dumps(target, ensure_ascii=False)))
-            depth -= 1
-        elif nodes_depth and depth == nodes_depth + 1 and value in {'"type"', '"file"'}:
-            following = tokens[index+1:index+3]
-            if len(following) == 2 and following[0][0] == ":" and following[1][0].startswith('"'):
-                properties[value] = following[1][0] if value == '"type"' else following[1]
-    return _replacements(text, edits)
-
+# --- notebooks ---------------------------------------------------------------------------------
 
 def _payload(path, label, budget):
     content, _ = read_stable(path, max_bytes=min(MAX_NOTE_FILE_BYTES, budget.remaining))
@@ -524,30 +279,6 @@ def _asset_refs(payload):
             pending.extend(record)
 
 
-def _sidecar(path, budget):
-    match = finenotes._DEVICE_FILE.fullmatch(path.name)
-    if not match:
-        raise ValueError(f"Invalid FineNotes sidecar: {path.name}")
-    meta, device = match[1] == "_meta", match[2]
-    record, _ = _payload(path, "finenotes-meta" if meta else "finenotes-page", budget)
-    if record.get("dev") != device or (not meta and
-            (not isinstance(record.get("page"), str) or not finenotes._count(record.get("rev")))):
-        raise ValueError(f"Invalid FineNotes sidecar identity or revision: {path.name}")
-    return record, meta
-
-
-def _check_temps(folder):
-    if any(_transient(path.name) for path in folder.iterdir()):
-        raise ValueError(f"Syncthing temporary or conflict file in {folder.name}")
-
-
-def _quiet(path):
-    stamp = _stamp(path)
-    if max(stamp[2:]) > time.time_ns() - HOLD_SECONDS * 10**9:
-        raise ValueError(f"Changed or arrived within 30 minutes: {path.name}")
-    return stamp
-
-
 def _capture(root, anchor, files, siblings):
     if len(siblings) == 1 and anchor.parent != root and anchor.name.endswith(NOTEBOOK):
         return finenotes.read_notebook(root, anchor.parent.relative_to(root))
@@ -567,6 +298,22 @@ def _capture(root, anchor, files, siblings):
         return finenotes.read_notebook(folder.parent, folder.name)
 
 
+def _unit_walk(folder):
+    for path in sorted(folder.iterdir()):
+        info = check_node(path)
+        if info is None:
+            continue
+        if _protected(path.name) or _hidden(info):
+            raise ValueError(f"Notebook unit contains a protected or hidden path: {path.name}")
+        if stat.S_ISDIR(info.st_mode):
+            yield path, True
+            yield from _unit_walk(path)
+        elif stat.S_ISREG(info.st_mode):
+            yield path, False
+        else:
+            raise ValueError(f"Unsupported notebook path: {path.name}")
+
+
 def _owned_paths(root, anchor, label):
     if not label:
         return [], []
@@ -577,7 +324,7 @@ def _owned_paths(root, anchor, label):
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f"Expected a notebook folder: {home.name}")
     folders, files = [home], []
-    for path, directory in _walk(home, strict=True):
+    for path, directory in _unit_walk(home):
         (folders if directory else files).append(path)
     return sorted(folders), sorted(files)
 
@@ -600,8 +347,6 @@ def _unit(root, anchor):
         _check_temps(folder)
     if folders:
         _check_temps(folders[0].parent)
-    if any(_protected(path.name) for path in folders + sidecars):
-        raise ValueError("Notebook unit contains a protected path")
     stamps = {anchor: stamp} | {path: _quiet(path) for path in sidecars}
     view = _capture(root, anchor, stamps, siblings)
     warnings = [warning for warning in view["warnings"] if "outside the worksheet page view" not in warning]
@@ -620,100 +365,6 @@ def _unit(root, anchor):
     return stamps, folders, label, backgrounds
 
 
-def _notebook_assets(root, notebooks):
-    assets, unreadable = set(), False
-    for anchor in notebooks:
-        try:
-            budget = CaptureBudget()
-            record, label = _payload(anchor, "goodobsidian", budget)
-            assets.update(map(_key, _asset_refs(record)))
-            _, sidecars = _owned_paths(root, anchor, label)
-            for sidecar in sidecars:
-                if sidecar.suffix.casefold() == ".md" and not _transient(sidecar.name):
-                    record, _ = _sidecar(sidecar, budget)
-                    assets.update(map(_key, _asset_refs(record)))
-        except (OSError, ValueError, zlib.error):
-            unreadable = True
-    return assets, unreadable
-
-
-def _transfer(source, target, expected):
-    """Move one file exclusively. POSIX can leave two names after an interruption."""
-    with _parent(source) as (src_fd, src_dir), _parent(target) as (dst_fd, dst_dir):
-        _same_path(source.parent, src_dir)
-        _same_path(target.parent, dst_dir)
-        info = check_node(source)
-        if _hash(source) != expected or not info:
-            raise ValueError(f"Source changed: {source.name}")
-        _same_path(source, info)
-        if os.name == "nt":
-            os.rename(source, target)
-        else:
-            src_name, src_options = _at(source, src_fd)
-            dst_name, _ = _at(target, dst_fd)
-            os.link(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd, follow_symlinks=False)
-            _same_path(target, info)
-            _same_path(source, info)
-            if _hash(target) != expected:
-                raise ValueError(f"File changed while being moved: {source.name}")
-            os.unlink(src_name, **src_options)
-
-
-def _unlink(path, expected):
-    with _parent(path) as (descriptor, parent):
-        info = check_node(path)
-        if _hash(path) != expected or not info:
-            raise ValueError(f"File changed: {path.name}")
-        _same_path(path.parent, parent)
-        _same_path(path, info)
-        name, options = _at(path, descriptor)
-        os.unlink(name, **options)
-
-
-def _edit_temporary(path, receipt):
-    tag = vault.digest(os.fsencode(path.name))[:12]
-    return path.with_name(f".rl-filing-{receipt}-{tag}.tmp")
-
-
-def _clean_edit(path, receipt):
-    temporary = _edit_temporary(path, receipt)
-    if (current := _hash(temporary)) is not None:
-        _unlink(temporary, current)
-
-
-def _replace_edit(path, content, expected, receipt):
-    """Replace only the expected bytes, leaving a journal-addressable stage on interruption."""
-    _clean_edit(path, receipt)
-    temporary = _edit_temporary(path, receipt)
-    with _parent(path) as (descriptor, parent):
-        original = check_node(path)
-        if original is None or _hash(path) != expected:
-            raise ValueError(f"File changed since filing preview: {path.name}")
-        stage, options = _at(temporary, descriptor)
-        target, _ = _at(path, descriptor)
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-        identity = None
-        try:
-            with os.fdopen(os.open(stage, flags, stat.S_IMODE(original.st_mode), **options), "wb") as handle:
-                identity = os.fstat(handle.fileno())
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            _same_path(temporary, identity)
-            _same_path(path.parent, parent)
-            _same_path(path, original)
-            if _hash(path) != expected:
-                raise ValueError(f"File changed since filing preview: {path.name}")
-            if descriptor is None:
-                os.replace(stage, target)
-            else:
-                os.replace(stage, target, src_dir_fd=descriptor, dst_dir_fd=descriptor)
-        finally:
-            current = check_node(temporary)
-            if identity and current and os.path.samestat(identity, current):
-                os.unlink(stage, **options)
-
-
 def _history(state):
     if state.is_dir():
         for path in sorted(state.glob("*.json"), reverse=True):
@@ -726,11 +377,85 @@ def _state(root, state_dir):
     return vault.checked(base / vault.digest(os.fsencode(os.path.normcase(root))))
 
 
-def _cap(result, key, values, limit=SHOWN):
-    result[key] = values[:limit]
-    if len(values) > limit:
-        result[f"more_{key}"] = len(values) - limit
+def _read_first_use(state):
+    content = vault.read(state / "first-use.json")
+    return None if content is None else json.loads(content)
 
+
+def first_use(root, state_dir=DEFAULT_STATE):
+    """The record that tells `inbox_place` which root files are old, or None before filing was used."""
+    return _read_first_use(_state(vault.vault_root(root), state_dir))
+
+
+def _unfinished(record):
+    return record["phase"] in {"prepared", "undoing"}
+
+
+def _written(history):
+    """What filing itself wrote at each path, oldest first: time, content hash and file identity."""
+    found = defaultdict(list)
+    for record in history:
+        for edit in record["edits"]:
+            found[edit["to"]].append((record["id"], edit["after"], edit.get("identity")))
+            if "reverted" in edit:
+                relative, identity, at = edit["reverted"]
+                found[relative].append((at, None, identity))
+    for writes in found.values():
+        writes.sort(key=lambda write: write[0])
+    return found
+
+
+def _since(written, record):
+    """The writes to this filing's note, by itself or by a later filing that changed a link in it."""
+    return [entry for entry in written.get(record["to"], ()) if entry[0] >= record["id"]]
+
+
+# --- where a note belongs ----------------------------------------------------------------------
+
+CODE = re.compile(r"([^\W\d_]+) ?(\d{2,}[^\W\d_]?)(?!\w)")
+SEPARATOR = re.compile(r" [-–—] |:")
+
+
+def _has(text, words):
+    return bool(words) and re.search(rf"(?<!\w){re.escape(_key(words))}(?!\w)", _key(text)) is not None
+
+
+def _has_code(text, letters, digits):
+    """`QC101` in any case; with a space only as `MATH 120`, so that ordinary prose does not match."""
+    found = re.finditer(rf"(?<!\w){re.escape(letters)}( ?){re.escape(digits)}(?!\w)",
+                        unicodedata.normalize("NFC", text), re.I)
+    return any(not match[1] or match[0][:len(letters)].isupper() for match in found)
+
+
+def _full_name(label, name):
+    """A folder name of two or more words anywhere, or a single word set off before a separator."""
+    if len(name.split()) >= 2:
+        return _has(label, name)
+    parts = SEPARATOR.split(label, maxsplit=1)
+    return len(parts) == 2 and _key(parts[0].strip()) == _key(name)
+
+
+def _note_name(path):
+    return path.name[:-len(NOTEBOOK)] if _notebook(path.name) else path.stem
+
+
+def _title(path, text, properties):
+    title = properties.get("title") or ""
+    if not title:
+        front = FRONT.match(text)
+        heading = re.search(r"^ {0,3}#[ \t]+([^\r\n]+)", _mask(text)[front.end() if front else 0:], re.M)
+        title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[1]).strip() if heading else ""
+    return title or _note_name(path)
+
+
+def _scope_folder(base, kind, path):
+    folder = TYPED_FOLDERS.get(kind)
+    if not folder:
+        folder = "Notebooks" if _notebook(path.name) else "Sources" if path.suffix.casefold() in OFFICE else "Notes"
+    return f"{base}/{folder}"
+
+
+# --- filing ------------------------------------------------------------------------------------
 
 class Filing:
     def __init__(self, root, state_dir, sources=()):
@@ -738,7 +463,7 @@ class Filing:
         self.state = _state(self.root, state_dir)
         self.scopes = {}
         self.codes = defaultdict(set)
-        self.repositories = defaultdict(set)
+        self.hints = defaultdict(set)  # words that only suggest a scope
         for source in sources:
             folder = Path(source["root"])
             kind = source["scope_kind"]
@@ -749,54 +474,92 @@ class Filing:
                 continue
             try:
                 if vault.checked(folder).is_dir():
-                    base = folder.relative_to(self.root).as_posix()
-                    self.scopes[base] = kind, source["scope_id"]
-                    if kind == "course":
-                        main = self._path(f"{base}/{folder.name}.md")
-                        code = folder.name.split()[0]
-                        if code.isupper() or any(char.isdecimal() for char in code):
-                            self.codes[base].add(code)
-                        if main.is_file():
-                            _, props = _properties(_text(read_stable(main, max_bytes=MAX_NOTE_FILE_BYTES)[0]))
-                            if props.get("code"):
-                                self.codes[base].add(props["code"])
-                    else:
-                        self.repositories[base] = self._repository_names(folder / "Repositories")
+                    self._scope(folder, kind, source["scope_id"])
             except (OSError, ValueError):
                 continue
-        knowledge = self.root / "02 Knowledge"
-        self.domains = {}
-        if self._directory(knowledge):
-            for folder in knowledge.iterdir():
+        self.domains = {_key(folder.name): self._rel(folder) for folder in self._children("02 Knowledge")
+                        if folder.is_dir() and not _protected(folder.name)}
+
+    def _scope(self, folder, kind, scope_id):
+        base = self._rel(folder)
+        self.scopes[base] = kind
+        self.hints[base].update({scope_id, folder.name})
+        if kind == "course":
+            written = [folder.name]
+            main = self._path(f"{base}/{folder.name}.md")
+            if main.is_file():
+                written.append(_properties(_text(read_stable(main, max_bytes=MAX_NOTE_FILE_BYTES)[0]))[1].get("code", ""))
+            for code in filter(str.strip, written):
+                self.hints[base].add(code.split()[0])
+                if (match := CODE.match(code)) and match[1].isupper():
+                    self.codes[base].add((match[1], match[2]))
+        for note in self._children(f"{base}/Repositories"):
+            if note.suffix.casefold() == ".md" and _candidate_file(note.name):
                 try:
-                    info = check_node(folder)
-                except ValueError:
+                    text = _text(read_stable(note, max_bytes=MAX_NOTE_FILE_BYTES)[0])
+                except (OSError, ValueError):
                     continue
-                if info and stat.S_ISDIR(info.st_mode) and not _protected(folder.name):
-                    self.domains[_key(folder.name)] = folder.relative_to(self.root).as_posix()
-
-    @staticmethod
-    def _directory(path):
-        try:
-            return vault.checked(path).is_dir()
-        except ValueError:
-            return False
-
-    def _repository_names(self, folder):
-        names = set()
-        if not self._directory(folder):
-            return names
-        for path in folder.iterdir():
-            if not _candidate_file(path.name) or _notebook(path.name) or path.suffix.casefold() != ".md":
-                continue
-            try:
-                content, _ = read_stable(vault.checked(path), max_bytes=MAX_NOTE_FILE_BYTES)
-                text = _text(content)
                 front, properties = _properties(text)
-                names.update({path.stem, _title(path, text, properties)} | _aliases(front, properties))
-            except (OSError, ValueError):
+                aliases = re.findall(r"[^\[\],'\"]+", properties.get("aliases", ""))
+                if front and not aliases:
+                    block = re.search(r"^aliases:[ \t]*\r?\n((?:[ \t]*-[^\r\n]*\r?\n)+)", front["rows"], re.M)
+                    aliases = [_scalar(row.split("-", 1)[1].strip()) for row in block[1].splitlines()] if block else []
+                self.hints[base].update({note.stem, _title(note, text, properties), *map(str.strip, aliases)})
+
+    def _children(self, relative):
+        try:
+            folder = vault.within(self.root, relative)
+            return sorted(path for path in folder.iterdir() if check_node(path)) if folder.is_dir() else []
+        except (OSError, ValueError):
+            return []
+
+    def _classify(self, path, text, backgrounds):
+        """Certain destinations with their evidence, whether a property contradicts them, and a summary."""
+        front, properties = _properties(text)
+        title = _title(path, text, properties)
+        body = _mask(text)[front.end() if front else 0:]
+        labels = (_note_name(path), title)
+        matches, candidates, uncertain = defaultdict(set), set(), False
+        kind = _key(properties.get("type", ""))
+        for prop in ("course", "project"):
+            if prop not in properties:
                 continue
-        return names
+            link = re.fullmatch(r"\[\[([^\[\]#|]+)(?:\\?\|[^\[\]]*)?\]\]", properties[prop])
+            target = _key(link[1].strip(" /\\").replace("\\", "/")).removesuffix(".md") if link else ""
+            found = [base for base, scope in self.scopes.items() if scope == prop and target in
+                     {_key(base), _key(PurePosixPath(base).name), _key(f"{base}/{PurePosixPath(base).name}")}]
+            uncertain |= not found
+            for base in found:
+                matches[_scope_folder(base, kind, path)].add(f"{prop} property")
+        for base, scope in self.scopes.items():
+            folder = _scope_folder(base, kind, path)
+            if any(_has_code(label, *code) for code in self.codes[base] for label in labels):
+                matches[folder].add("course code in title or filename")
+            if any(_full_name(label, PurePosixPath(base).name) for label in labels):
+                matches[folder].add(f"{scope} folder name in title or filename")
+            if scope == "course" and any(_key(link).startswith(_key(base) + "/") for link in backgrounds):
+                matches[folder].add("PDF background in course folder")
+            if any(_has(label, word) for word in self.hints[base] for label in (*labels, body)):
+                candidates.add(folder)
+        if path.suffix.casefold() == ".md" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.stem):
+            try:
+                date.fromisoformat(path.stem)
+                matches["05 Daily"].add("date filename")
+            except ValueError:
+                pass
+        if kind in {"decision", "paper"}:
+            matches["04 Decisions" if kind == "decision" else "03 Sources/Papers"].add(f"type: {kind}")
+        if kind == "concept":
+            domain = self.domains.get(_key(properties.get("domain", "")))
+            if domain:
+                matches[domain].add("concept domain")
+            else:
+                uncertain = True
+        item = {"title": title[:200], "excerpt": " ".join(body.split())[:200],
+                "candidates": sorted(candidates | matches.keys())[:5]}
+        return matches, uncertain, item
+
+    # --- state ---------------------------------------------------------------------------------
 
     def _lock(self, dry_run):
         if dry_run:
@@ -809,6 +572,22 @@ class Filing:
 
     def _rel(self, path):
         return path.relative_to(self.root).as_posix()
+
+    def _first_use(self, dry_run):
+        """When filing was first used here, and which files were at the vault root by then."""
+        first = _read_first_use(self.state)
+        if first is None and not dry_run:
+            with os.scandir(self.root) as entries:
+                present = [(entry.name, _identity(os.stat(entry.path, follow_symlinks=False)))
+                           for entry in entries if entry.is_file(follow_symlinks=False)]
+            first = {"at": time.time_ns(), "names": [_key(name) for name, _ in present],
+                     "identities": [identity for _, identity in present]}
+            vault.write(self.state / "first-use.json", vault.json_bytes(first), None)
+        return first
+
+    def _inbox(self, relative, first):
+        """An inbox place; before the first use nothing at the vault root counts."""
+        return ("/" in relative or first is not None) and inbox_place(self.root, relative, first)
 
     def _save(self, record, *, new=False):
         path = self.state / f"{record['id']}.json"
@@ -839,25 +618,59 @@ class Filing:
             raise ValueError(f"Unknown filing ID: {receipt}")
         return json.loads(content)
 
-    def _files(self):
-        return {self._rel(path) for path, directory in _walk(self.root) if not directory}
+    # --- checks --------------------------------------------------------------------------------
 
-    def _check_asset(self, source, files, unit=()):
-        anchors = [self._path(relative) for relative in files if _notebook(relative)]
-        generated = self.root / GENERATED_ROOT
-        if self._directory(generated):
-            anchors.extend(path for path, directory in _walk(generated) if not directory and _notebook(path.name))
-        assets, unreadable = _notebook_assets(self.root, anchors)
-        relatives = {source} | {self._rel(path) for path in unit}
+    def _returned(self, relative, history):
+        """Whether this inbox file is a filed note that came back. Receipts are only read."""
+        path = self._path(relative)
+        identity = _identity(check_node(path))
+        checksum, written = None, _written(history)
+        for record in history:
+            if record["phase"] in {"prepared", "cancelled"} or record.get("cancel"):
+                continue  # never filed
+            anchor = record["files"][0]
+            versions = [version for *_, version in _since(written, record) if version]
+            own = anchor.get("restored_identity") or (versions or [anchor["identity"]])[-1]
+            same_file = identity is not None and identity == own
+            same_place = _key(record["from"]) == _key(relative)
+            if same_file or same_place:
+                filed = check_node(self.root / record["to"])
+                if same_file and _identity(filed) != own or same_place and filed is None:
+                    return True
+            if checksum is None:
+                content, _ = read_stable(path)
+                text = content.decode("utf-8-sig", "replace")
+                front = FRONT.match(text)
+                long = len(text[front.end() if front else 0:].strip()) > LONG_TEXT
+                checksum = vault.digest(content) if long else ""
+            after = [edit["after"] for edit in record["edits"] if edit["from"] == record["from"]]
+            if checksum and checksum in [anchor["before"], *after]:
+                return True
+        return False
+
+    def _held(self, snap, relative):
+        """Why a file may be moved only when the user asks for it."""
+        suffix = _suffix(relative)
+        if suffix in {".tex", ".html"}:
+            return "LaTeX and HTML files depend on the files beside them"
+        if suffix in OFFICE:
+            name = posixpath.basename(relative)
+            users = snap.mentioning([name], LINKING | {".tex", ".html", ".txt"})
+            users += snap.mentioning([posixpath.splitext(name)[0]], {".tex"})
+            if others := sorted(set(users) - {relative}):
+                return f"Other files refer to it: {', '.join(others[:3])}"
+        return None
+
+    def _check_asset(self, snap, relatives):
+        assets, unreadable = snap.assets()
         if any(_key(relative) in assets for relative in relatives):
             raise ValueError("A FineNotes notebook refers to this file by path")
-        if unreadable and any(PurePosixPath(relative).suffix.casefold() not in {".md", ".txt", ".tex"}
-                              for relative in relatives):
+        if unreadable and any(_suffix(relative) not in {".md", ".txt", ".tex"} for relative in relatives):
             raise ValueError("An unreadable FineNotes notebook may refer to this file by path")
 
     def _destination(self, relative):
         allowed = GLOBAL_FOLDERS | set(self.domains.values())
-        for base, (kind, _) in self.scopes.items():
+        for base, kind in self.scopes.items():
             suffixes = SCOPED_FOLDERS | (PROJECT_FOLDERS if kind == "project" else set())
             allowed.update(f"{base}/{suffix}" for suffix in suffixes)
         if relative not in allowed:
@@ -872,55 +685,58 @@ class Filing:
             raise ValueError(f"Expected a filing folder: {relative}")
         return dest
 
-    def _collision(self, source, target, files):
-        # A move or rename must not create a new ambiguity for an Obsidian short link.
-        stem = _without_md(_key(target.name))
-        if any(_without_md(_key(posixpath.basename(path))) == stem and path != source for path in files):
-            raise ValueError(f"Name would be ambiguous: {target.name}. Choose a unique --name.")
-
     def _additions(self, destination, properties):
         kind = {"Lectures": "lecture", "Topics": "topic", "Sources": "source", "Papers": "paper",
                 "Books": "source", "Documentation": "source", "Handouts": "source", "04 Decisions": "decision",
                 "05 Daily": "daily"}.get(destination.name, "concept" if destination.parent.name == "02 Knowledge" else "note")
         additions = [("type", kind)]
-        for base, (scope, _) in self.scopes.items():
+        for base, scope in self.scopes.items():
             if destination.is_relative_to(self._path(base)) and not ({"course", "project"} & properties.keys()):
                 additions.append((scope, json.dumps(f"[[{PurePosixPath(base).name}]]", ensure_ascii=False)))
                 break
         return additions
 
-    def _edits(self, files, moves, target, source):
-        before, after = LinkIndex(files), LinkIndex((files - moves.keys()) | set(moves.values()))
-        changes = {}
-        for relative in sorted(files):
-            path = self._path(relative)
-            ext = path.suffix.casefold()
-            if (ext not in {".md", ".canvas"} or _transient(path.name)
-                    or "pages" in map(_key, path.relative_to(self.root).parts[:-1])):
+    def _edits(self, snap, moves, source, target):
+        """The link and property changes of a move, and the links that would stop working."""
+        affected = set(snap.mentioning(_stem(old) for old in moves)) | {source}
+        changes, added, broken = {}, None, []
+        for relative in sorted(affected):
+            ext = _suffix(relative)
+            parts = relative.split("/")
+            if ext not in LINKING or _transient(parts[-1]) or "pages" in map(_key, parts[:-1]):
                 continue
-            content, _ = read_stable(path)
+            content, _ = read_stable(self._path(relative))
             try:
                 text = _text(content)
             except UnicodeError:
                 if relative == source:
                     raise ValueError("The note is not UTF-8") from None
                 continue
-            rewritten = _markdown(text, relative, before, after, moves) if ext == ".md" else _canvas(text, moves)
+            canvas = ext == ".canvas"
+            rewritten = text if any(map(_protected, parts)) else _rewrite(text, moves, canvas)
             if _notebook(relative) and rewritten != text:
-                raise ValueError(f"The move would break a link in FineNotes notebook {path.name}")
+                raise ValueError(f"The move would change a link inside FineNotes notebook {parts[-1]}")
+            for old, new in zip(_targets(text, canvas), _targets(rewritten, canvas)):
+                meant = snap.resolve(old, relative)
+                if meant and snap.resolve(new, moves.get(relative, relative), moves) != {moves.get(m, m) for m in meant}:
+                    broken.append(f"{relative}: {old}")
             if relative == source and ext == ".md" and not _notebook(relative):
-                _, properties = _properties(text)
-                rewritten = _add_properties(rewritten, self._additions(target.parent, properties))
+                rewritten, added = _add_properties(rewritten, self._additions(target.parent, _properties(text)[1]))
             if rewritten != text:
                 changes[relative] = content, _encode(rewritten, content)
-        return changes
+        return changes, added, broken
 
-    def _plan(self, source, destination, name, reason, files, unit):
+    # --- a move --------------------------------------------------------------------------------
+
+    def _plan(self, snap, source, destination, name, reason, unit):
         anchor = self._path(source)
         folder = self._destination(destination)
-        keep_folder = anchor.parent != self.root and anchor.parent.name != PROJECTS and _standalone(anchor)
+        parent = anchor.parent
+        # A notebook's own folder moves with it. A shared or canonical folder never does.
+        keep_folder = (parent != self.root and parent.name != PROJECTS and _standalone(anchor)
+                       and (inbox_place(self.root, source) or parent.parent.name == "Notebooks"))
         if keep_folder:
-            folder = self._path(f"{destination}/{anchor.parent.name}")
+            folder = self._path(f"{destination}/{parent.name}")
             if check_node(folder) is not None:
                 raise ValueError(f"Destination notebook folder already exists: {self._rel(folder)}")
         destination = self._rel(folder)
@@ -933,21 +749,24 @@ class Filing:
         target = self._path(f"{destination}/{name}")
         if target == anchor or check_node(target) is not None:
             raise ValueError(f"Destination already exists: {self._rel(target)}")
-        self._collision(source, target, files)
+        # A move or rename must not make a short link mean two files.
+        stem = _stem(name)
+        if other := sorted(path for path in snap.names.get(stem, ()) if _stem(path) == stem and path != source):
+            raise ValueError(f"Another file has the same name ({other[0]}), so a short link would be ambiguous. "
+                             "Rename one of them, or move with a different --name.")
         stamps, folders, label, _ = unit
         moves = {source: self._rel(target)}
-        relocated = folder != anchor.parent
-        self._check_asset(source, files, stamps if relocated else ())
+        relocated = folder != parent
+        self._check_asset(snap, [source, *(self._rel(path) for path in stamps if relocated)])
         old_dirs = [self._rel(path) for path in folders] if relocated else []
-        new_dirs = [self._rel(folder / path.relative_to(anchor.parent)) for path in folders] if relocated else []
+        new_dirs = [self._rel(folder / path.relative_to(parent)) for path in folders] if relocated else []
         if keep_folder:
-            old_dirs = [self._rel(anchor.parent), *([self._rel(anchor.parent / "Pages")]
-                        if (anchor.parent / "Pages").is_dir() else []), *old_dirs]
-            if (anchor.parent / "Pages").is_dir():
+            pages = (parent / "Pages").is_dir()
+            old_dirs = [self._rel(parent), *([self._rel(parent / "Pages")] if pages else []), *old_dirs]
+            if pages:
                 new_dirs.insert(0, self._rel(folder / "Pages"))
         if relocated and label:
-            home = self._path(f"{destination}/Pages/{label}")
-            if check_node(home) is not None:
+            if check_node(self._path(f"{destination}/Pages/{label}")) is not None:
                 raise ValueError(f"Destination already contains Pages/{label}")
             if folder.is_dir():
                 budget = CaptureBudget()
@@ -956,20 +775,26 @@ class Filing:
                         raise ValueError(f"Destination already has a notebook for Pages/{label}")
         for path in stamps:
             if path != anchor and relocated:
-                moves[self._rel(path)] = self._rel(folder / path.relative_to(anchor.parent))
-        edits = self._edits(files, moves, target, source)
+                moves[self._rel(path)] = self._rel(folder / path.relative_to(parent))
+        edits, added, broken = self._edits(snap, moves, source, target)
         record = {"id": f"{time.time_ns()}-{uuid.uuid4().hex}", "from": source, "to": self._rel(target),
                   "because": reason, "phase": "prepared", "label": label, "old_dirs": old_dirs,
-                  "new_dirs": new_dirs, "created_dirs": {}, "files": [], "edits": [], "reunions": []}
+                  "new_dirs": new_dirs, "created_dirs": {}, "files": [], "edits": [], "added": added}
         for old, new in moves.items():
             self._path(new)  # Validate all sidecar targets before journaling.
             record["files"].append({"from": old, "to": new, **_info(self._path(old))})
-        return record, edits
+        return record, edits, broken
 
     def _mkdir(self, relative, record):
         for made in make_dirs(self.root, relative):
             record["created_dirs"][self._rel(made)] = _identity(check_node(made))
         self._save(record)
+
+    def _remove_empty(self, relatives):
+        for relative in relatives:
+            folder = self._path(relative)
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
 
     def _apply(self, record, edits, unit):
         for relative, (before, after) in edits.items():
@@ -980,10 +805,8 @@ class Filing:
         self._mkdir(posixpath.dirname(record["to"]), record)
         for relative in record["new_dirs"]:
             self._mkdir(relative, record)
-        source = self._path(record["from"])
-        self._check_asset(record["from"], self._files(), (self._path(entry["from"]) for entry in record["files"]))
-        if _unit(self.root, source) != unit:
-            raise ValueError("The source unit changed during filing; use undo to clear the journal")
+        if _unit(self.root, self._path(record["from"])) != unit:
+            raise ValueError("The source unit changed during filing")
         for entry in record["files"]:
             old, new = self._path(entry["from"]), self._path(entry["to"])
             _check_temps(old.parent)
@@ -993,324 +816,346 @@ class Filing:
         for edit in record["edits"]:
             path = self._path(edit["to"])
             _replace_edit(path, edits[edit["from"]][1], edit["before"], record["id"])
-            if edit["from"] == record["from"]:
-                record["files"][0]["applied_identity"] = _identity(check_node(path))
-        for relative in reversed(record["old_dirs"]):
-            folder = self._path(relative)
-            if folder.is_dir() and not any(folder.iterdir()):
-                folder.rmdir()
+            edit["identity"] = _identity(check_node(path))
+        self._remove_empty(reversed(record["old_dirs"]))
         record["phase"] = "filed"
         self._save(record)
 
-    @staticmethod
-    def _summary(record, dry_run=False):
-        return {"id": None if dry_run else record["id"], "from": record["from"], "to": record["to"],
-                "because": record["because"]}
-
-    def _process(self, source, destination, name, reason, files, unit, dry_run):
-        record, edits = self._plan(source, destination, name, reason, files, unit)
-        if not dry_run:
-            try:
-                self._apply(record, edits, unit)
-            except (OSError, ValueError, zlib.error) as error:
-                if (self.state / f"{record['id']}.json").exists():
-                    raise ValueError(f"{error}. Recovery: file undo {record['id']}") from error
+    def _run(self, snap, record, edits, unit):
+        """Apply a planned move. After a failure, put everything back at once."""
+        try:
+            self._apply(record, edits, unit)
+        except (OSError, ValueError, zlib.error) as error:
+            if not (self.state / f"{record['id']}.json").exists():
                 raise
-        return self._summary(record, dry_run)
+            try:
+                restored = self._undo(self._record(record["id"]))["status"] == "cancelled"
+            except (OSError, ValueError, zlib.error):
+                restored = False
+            outcome = "Nothing was changed" if restored else f"Recovery: {COMMAND} undo {record['id']}"
+            raise ValueError(f"{error}. {outcome}") from error
+        snap.moved({entry["from"]: entry["to"] for entry in record["files"]}, [edit["to"] for edit in record["edits"]])
 
-    def auto(self, *, dry_run=False):
-        filed, undecided, waiting = [], [], []
+    # --- commands ------------------------------------------------------------------------------
+
+    def auto(self, *, dry_run=False, tablet_synced=False, offset=0):
+        deadline = time.monotonic() + TIME_LIMIT
+        filed, undecided, waiting, ready, recovered = [], [], [], [], []
+        remaining, busy = 0, set()
+        if offset < 0:
+            raise ValueError("Expected --offset of 0 or more")
         with self._lock(dry_run):
-            files = self._files()
-            hashes, identities = {}, {}
-            for record in _history(self.state):
-                anchor = record["files"][0]
-                checksums = [anchor["before"], anchor.get("restored_hash")]
-                checksums.extend(edit["after"] for edit in record["edits"] if edit["from"] == record["from"])
-                checksums.extend(item["kept"] for item in record["reunions"] if item["from"] == record["from"])
-                fingerprints = [anchor["identity"], anchor.get("applied_identity"), anchor.get("restored_identity")]
-                fingerprints.extend(record.get("returned", []))
-                hashes.update((value, record) for value in checksums if value)
-                identities.update((tuple(value), record) for value in fingerprints if value)
-            for relative in sorted(files):
-                if not _candidate_file(relative) or not inbox_place(self.root, relative):
-                    continue
-                path = self._path(relative)
+            first = self._first_use(dry_run)
+            for record in list(filter(_unfinished, _history(self.state))):
+                command = f"{COMMAND} undo {record['id']}"
                 try:
-                    identity = _stamp(path)[0]
-                    prior = identities.get(tuple(identity or ()))
-                    if prior is None and hashes:
-                        prior = hashes.get(_hash(path))
-                        if prior is not None and identity and not dry_run:
-                            prior.setdefault("returned", []).append(identity)
-                            self._save(prior)
-                            identities[tuple(identity)] = prior
-                    if prior is not None:
-                        raise ValueError("Previously filed; the user returned it or undid filing")
-                    unit = _unit(self.root, path)
-                    self._check_asset(relative, files)
-                    if path.suffix.casefold() in IMAGES:
-                        continue
+                    if dry_run or (_notebook(record["from"]) and not tablet_synced):
+                        raise ValueError(f"An earlier filing is unfinished. Run: {command}")
+                    status = self._undo(record)["status"]
+                    if status == "refused":
+                        raise ValueError(f"An earlier filing cannot be settled yet. Run: {command}")
+                    recovered.append(f"{status}: {record['from']} -> {record['to']} [{record['id']}]")
+                except (OSError, ValueError, zlib.error) as error:
+                    waiting.append({"path": record["from"], "reason": str(error)[:400]})
+                    busy.update(entry[key] for entry in record["files"] for key in ("from", "to"))
+            snap = Snapshot(self.root)
+            history = list(_history(self.state))
+            for relative in sorted(snap.files.values()):
+                if (not _candidate_file(relative) or _suffix(relative) in IMAGES or relative in busy
+                        or not self._inbox(relative, first)):
+                    continue
+                if time.monotonic() >= deadline or len(filed) >= MAX_FILED:
+                    remaining += 1
+                    continue
+                try:
+                    path = self._path(relative)
+                    returned = self._returned(relative, history)
+                    unit = None if returned else _unit(self.root, path)
                     text = (_text(read_stable(path, max_bytes=MAX_NOTE_FILE_BYTES)[0])
-                            if path.suffix.casefold() in {".md", ".txt", ".tex", ".html"} else "")
-                    front, properties = _properties(text)
-                    body = text[front.end():] if front else text
-                    title = _title(path, text, properties)
-                    matches, candidates, uncertain = _signals(self.scopes, self.codes, self.repositories, self.domains,
-                                                               path, title, properties, _code_mask(body), unit[3])
+                            if _suffix(relative) in {".md", ".txt", ".tex", ".html"} else "")
+                    matches, uncertain, item = self._classify(path, text, unit[3] if unit else ())
+                    if returned:
+                        undecided.append({"path": relative, **item, "returned": True})
+                        continue
+                    if held := self._held(snap, relative):
+                        raise ValueError(f"{held}. Move it only if the user asks (--asked)")
                     if len(matches) != 1 or uncertain:
-                        excerpt = " ".join(_code_mask(body).split())[:200]
-                        item = {"path": relative, "title": title[:200], "excerpt": excerpt}
-                        _cap(item, "candidates", candidates)
-                        undecided.append(item)
+                        self._check_asset(snap, [relative])
+                        undecided.append({"path": relative, **item})
                         continue
                     destination, evidence = next(iter(matches.items()))
-                    filed.append(self._process(relative, destination, None, ", ".join(sorted(evidence)), files,
-                                               unit, dry_run))
+                    record, edits, broken = self._plan(snap, relative, destination, None,
+                                                       ", ".join(sorted(evidence)), unit)
+                    if broken:
+                        raise ValueError(f"Moving it to {destination} would break these links: {'; '.join(broken[:3])}")
+                    if _notebook(relative) and not tablet_synced:
+                        ready.append(f"{relative} -> {record['to']}")
+                        continue
                     if not dry_run:
-                        files = self._files()
+                        self._run(snap, record, edits, unit)
+                    filed.append(f"{relative} -> {record['to']}" + ("" if dry_run else f" [{record['id']}]"))
                 except (OSError, ValueError, zlib.error) as error:
                     waiting.append({"path": relative, "reason": str(error)[:400]})
-        result = {"dry_run": dry_run}
-        _cap(result, "filed", filed)
-        _cap(result, "undecided", undecided)
-        _cap(result, "waiting", waiting)
+        result = {"dry_run": dry_run, "filed": filed}
+        for key, values in (("undecided", undecided), ("waiting", waiting)):
+            result[key] = values[offset:offset + PAGE]
+            if len(values) > len(result[key]):
+                result[f"{key}_total"] = len(values)
+        for key, value in (("ready_notebooks", ready), ("recovered", recovered), ("remaining", remaining)):
+            if value:
+                result[key] = value
         return result
 
-    def move(self, source, destination, *, reason, name=None, asked=False, dry_run=False):
+    def move(self, source, destination, *, reason, name=None, asked=False, tablet_synced=False, dry_run=False):
         source, destination = _relative(self.root, source), _relative(self.root, destination)
         if not _candidate_file(source):
             raise ValueError(f"Protected or unsupported source: {source}")
-        if not asked and not inbox_place(self.root, source):
-            raise ValueError("Outside the filing inboxes, use --asked only at the user's request")
         if not reason.strip():
             raise ValueError("Provide a filing reason")
+        if _notebook(source) and not (tablet_synced or dry_run):
+            raise ValueError("Moving a notebook needs --tablet-synced: first the user confirms that the tablet shows "
+                             "everything as synced and that they are not writing in it")
         with self._lock(dry_run):
-            path = self._path(source)
-            files = self._files()
-            if source not in files:
+            first = self._first_use(dry_run)
+            snap = Snapshot(self.root)
+            if source not in snap.files.values():
                 raise ValueError(f"No eligible source file: {source}")
-            unit = _unit(self.root, path)
-            summary = self._process(source, destination, name, reason.strip()[:200], files, unit, dry_run)
-        return {**summary, "dry_run": dry_run}
-
-    def list(self, limit=SHOWN):
-        if not 1 <= limit <= 50:
-            raise ValueError("Expected --limit from 1 to 50")
-        result = {}
-        _cap(result, "moves", [{**self._summary(record), "status": record["phase"]}
-                               for record in _history(self.state)], limit)
+            history = list(_history(self.state))
+            for record in filter(_unfinished, history):
+                if any(source in (entry["from"], entry["to"]) for entry in record["files"]):
+                    raise ValueError(f"An earlier filing is unfinished. Run: {COMMAND} undo {record['id']}")
+            if not asked:
+                if not self._inbox(source, first):
+                    raise ValueError("Outside the filing inboxes, use --asked only at the user's request")
+                if self._returned(source, history):
+                    raise ValueError("This note was filed before and came back. Use --asked only at the user's request")
+                if held := self._held(snap, source):
+                    raise ValueError(f"{held}. Use --asked only at the user's request")
+            unit = _unit(self.root, self._path(source))
+            record, edits, broken = self._plan(snap, source, destination, name, reason.strip()[:200], unit)
+            if broken and not asked:
+                raise ValueError(f"The move would break these links: {'; '.join(broken[:5])}. "
+                                 "Use --asked only if the user accepts that")
+            if not dry_run:
+                self._run(snap, record, edits, unit)
+        result = {"id": None if dry_run else record["id"], "from": source, "to": record["to"],
+                  "because": record["because"], "dry_run": dry_run}
+        if broken:
+            result["broken_links"] = broken[:10]
         return result
 
-    def _move_back(self, entry, after):
+    def list(self, limit=PAGE, offset=0):
+        if not 1 <= limit <= 50 or offset < 0:
+            raise ValueError("Expected --limit from 1 to 50 and --offset of 0 or more")
+        records = list(_history(self.state))
+        moves = [{"id": record["id"], "from": record["from"], "to": record["to"], "status": record["phase"]}
+                 for record in records[offset:offset + limit]]
+        return {"moves": moves, "total": len(records)}
+
+    # --- undo and recovery ---------------------------------------------------------------------
+
+    def _include_new_sidecars(self, record):
+        """Pages that the tablet added to the filed notebook move back with it."""
+        old_anchor, new_anchor = self._path(record["from"]), self._path(record["to"])
+        if old_anchor.parent == new_anchor.parent or not record["label"]:
+            return
+        known = {entry["to"] for entry in record["files"]}
+        for path in _owned_paths(self.root, new_anchor, record["label"])[1]:
+            if self._rel(path) not in known:
+                old = old_anchor.parent / path.relative_to(new_anchor.parent)
+                record["files"].append({"from": self._rel(old), "to": self._rel(path), **_info(path)})
+
+    def _ours(self, record, entry, path):
+        if record["label"]:
+            if entry is not record["files"][0]:
+                return True  # a page in the notebook's own Pages folder
+            try:
+                return _payload(path, "goodobsidian", CaptureBudget())[1] == record["label"]
+            except (OSError, ValueError, zlib.error):
+                return False
+        writes = _since(_written(_history(self.state)), record) if entry is record["files"][0] else []
+        if _hash(path) in {entry["before"], *(checksum for _, checksum, _ in writes)}:
+            return True
+        identity = _identity(check_node(path))
+        versions = [version for *_, version in writes if version]
+        return identity is not None and identity == (versions or [entry["identity"]])[-1]  # a freed number is reused
+
+    def _obstacles(self, record):
+        """Why this filing cannot be put back as a whole."""
+        problems = []
+        for index, entry in enumerate(record["files"]):
+            try:
+                old, new = self._path(entry["from"]), self._path(entry["to"])
+                source, destination = check_node(old), check_node(new)
+                if any((info := check_node(folder)) and not stat.S_ISDIR(info.st_mode)
+                       for folder in old.parents if folder.is_relative_to(self.root)):
+                    raise ValueError("A file now stands where its folder was")
+                if source and destination:
+                    if not os.path.samestat(source, destination):
+                        raise ValueError("The old place contains another file")
+                elif destination:
+                    if not self._ours(record, entry, new):
+                        raise ValueError("The filed path contains a different file")
+                elif source:
+                    if record["phase"] == "filed" and not self._ours(record, entry, old):
+                        raise ValueError("The filed file is gone and the old place contains another file")
+                elif index == 0:
+                    raise ValueError("The filed file was renamed, moved or deleted")
+            except (OSError, ValueError) as error:
+                problems.append({"path": entry["to"], "reason": str(error)[:400]})
+        return problems
+
+    def _move_back(self, entry):
         old, new = self._path(entry["from"]), self._path(entry["to"])
         source, destination = check_node(old), check_node(new)
-        known = {entry["before"], after, entry.get("reunited_hash")} - {None}
         if destination is None:
-            if source is None or not stat.S_ISREG(source.st_mode):
-                raise ValueError("Both copies are missing")
             return
         if source:
             if not os.path.samestat(source, destination):
                 raise ValueError("The old place contains another file")
             _unlink(new, _hash(new))
             return
-        current = _hash(new)
-        if current not in known and not any(identity and identity == _identity(destination) for identity in
-                                           (entry["identity"], entry.get("applied_identity"))):
-            raise ValueError("The filed path contains a different file")
         if old.parent != self.root:
             make_dirs(self.root, self._rel(old.parent))
-        _transfer(new, old, current)
+        _transfer(new, old, _hash(new))
 
-    def _include_new_sidecars(self, record):
-        old_anchor, new_anchor = self._path(record["from"]), self._path(record["to"])
-        if old_anchor.parent == new_anchor.parent or not record["label"]:
-            return
-        if new_anchor.is_file():
-            _, label = _payload(new_anchor, "goodobsidian", CaptureBudget())
-            if label != record["label"]:
-                raise ValueError("The filed path contains a different notebook")
-        _, files = _owned_paths(self.root, new_anchor, record["label"])
-        known = {entry["to"] for entry in record["files"]}
-        for path in files:
-            to = self._rel(path)
-            if to not in known:
-                old = old_anchor.parent / path.relative_to(new_anchor.parent)
-                record["files"].append({"from": self._rel(old), "to": to, **_info(path)})
+    def _locate(self, record, relative, history):
+        """Where a note edited by this filing is now, if another filing or undo moved it since."""
+        for other in history:
+            for entry in other["files"]:
+                if other["id"] > record["id"] and other["phase"] == "filed" and entry["from"] == relative:
+                    return self._locate(other, entry["to"], history)
+                if other["phase"] == "undone" and entry["to"] == relative and not (self.root / relative).exists():
+                    return entry["from"]
+        return relative
+
+    def _revert(self, record):
+        """Undo the link and property changes, keeping whatever the user wrote since."""
+        kept = []
+        reverse = {entry["to"]: entry["from"] for entry in record["files"]}
+        own = {entry["from"] for entry in record["files"]}
+        history = list(_history(self.state))
+        for edit in record["edits"]:
+            moved = edit["from"] in own
+            relative = edit["from"] if moved else self._locate(record, edit["from"], history)
+            _clean_edit(self._path(edit["to"] if moved else relative), record["id"])
+            path = self._path(relative)
+            current = _hash(path)
+            if current is None or current == edit["before"]:
+                continue
+            if current == edit["after"]:
+                _replace_edit(path, self._read_backup(edit["before"]), current, record["id"])
+                edit["reverted"] = [relative, _identity(check_node(path)), str(time.time_ns())]
+                continue
+            content, _ = read_stable(path)
+            try:
+                text = _text(content)
+            except UnicodeError:
+                continue
+            if edit["from"] == record["from"]:
+                text = _drop_properties(text, record["added"])
+            restored = _encode(_rewrite(text, reverse, _suffix(relative) == ".canvas"), content)
+            if restored != content:
+                _replace_edit(path, restored, vault.digest(content), record["id"])
+                edit["reverted"] = [relative, _identity(check_node(path)), str(time.time_ns())]
+            kept.append(relative)
+        return kept
+
+    def _undo(self, record):
+        """All or nothing: nothing is touched unless every file of the filing can go back."""
+        result = {"id": record["id"], "status": record["phase"]}
+        if record["phase"] in {"undone", "cancelled"}:
+            return result
+        self._include_new_sidecars(record)
+        cancel = record.get("cancel", record["phase"] == "prepared")  # an unfinished move was never filed
+        final = "cancelled" if cancel else "undone"
+        if problems := self._obstacles(record):
+            result["waiting"] = problems[:PAGE]
+            if _unfinished(record) and not any((self.root / entry["to"]).exists() for entry in record["files"]):
+                record["phase"] = result["status"] = final  # nothing of this filing is left to bring back
+                self._save(record)
+            else:
+                result["status"] = "refused"
+            return result
+        record.update(phase="undoing", cancel=cancel)
+        self._save(record)
+        for relative in record["old_dirs"]:
+            make_dirs(self.root, relative)
+        for entry in reversed(record["files"]):
+            self._move_back(entry)
+        if kept := self._revert(record):
+            result["kept_edits"] = kept[:PAGE]
+        for relative, identity in sorted(record["created_dirs"].items(), reverse=True):
+            if _identity(check_node(self._path(relative))) == identity:
+                self._remove_empty([relative])
+        anchor = self._path(record["from"])
+        if anchor.is_file():
+            record["files"][0]["restored_identity"] = _identity(check_node(anchor))
+        record["phase"] = result["status"] = final
+        self._save(record)
+        return result
 
     def undo(self, receipt):
         with self._lock(False):
-            record = self._record(receipt)
-            result = {"id": receipt, "status": record["phase"]}
-            if record["phase"] == "undone":
-                return result
-            self._include_new_sidecars(record)
-            record["phase"] = "undoing"
-            self._save(record)
-            waiting, skipped, conflicts = [], [], set()
-            edited = {edit["from"]: edit["after"] for edit in record["edits"]}
-            for relative in record["old_dirs"]:
-                try:
-                    make_dirs(self.root, relative)
-                except (ValueError, OSError) as error:
-                    waiting.append({"path": relative, "reason": str(error)[:400]})
-            for entry in reversed(record["files"]):
-                try:
-                    self._move_back(entry, edited.get(entry["from"]))
-                except (ValueError, OSError) as error:
-                    relative = entry["from"]
-                    waiting.append({"path": relative, "reason": str(error)[:400]})
-                    conflicts.add(relative)
-            for edit in record["edits"]:
-                relative = edit["from"]
-                if relative in conflicts:
-                    continue
-                try:
-                    path = self._path(relative)
-                    _clean_edit(self._path(edit["to"]), receipt)
-                    current = _hash(path)
-                    if current == edit["after"]:
-                        _replace_edit(path, self._read_backup(edit["before"]), current, receipt)
-                    elif current != edit["before"]:
-                        skipped.append({"path": relative, "reason": "Edited since filing"})
-                except (ValueError, OSError) as error:
-                    waiting.append({"path": relative, "reason": str(error)[:400]})
-            for relative in sorted(record["created_dirs"], reverse=True):
-                try:
-                    folder = self._path(relative)
-                    if (_identity(check_node(folder)) == record["created_dirs"][relative] and folder.is_dir()
-                            and not any(folder.iterdir())):
-                        folder.rmdir()
-                except (ValueError, OSError) as error:
-                    waiting.append({"path": relative, "reason": str(error)[:400]})
-            if record["from"] not in conflicts:
-                anchor = self._path(record["from"])
-                if anchor.is_file():
-                    info = _info(anchor)
-                    record["files"][0].update(restored_identity=info["identity"], restored_hash=info["before"])
-            record["phase"] = "undo_partial" if waiting else "undone"
-            self._save(record)
-            result["status"] = record["phase"]
-            _cap(result, "waiting", waiting)
-            _cap(result, "skipped_edits", skipped)
-            return result
-
-    def _reunite_one(self, record, old, new):
-        _check_temps(old.parent)
-        _quiet(old)
-        info = _info(old)
-        relative, target = self._rel(old), self._rel(new)
-        old_hash, new_hash = info["before"], _hash(new)
-        last = next((item for item in reversed(record["reunions"])
-                     if item["status"] == "pending" and item["from"] == relative and item["old"] == old_hash
-                     and item["kept"] == new_hash and item["identity"] == info["identity"]), None)
-        if last:
-            # A previous attempt backed up the old content and published the selected copy.
-            self._read_backup(old_hash)
-            _clean_edit(new, record["id"])
-            _unlink(old, old_hash)
-            last["status"] = "completed"
-            self._save(record)
-            return "finished interrupted reunion"
-        if new_hash is None:
-            entry = next((file for file in record["files"] if file["from"] == relative), None)
-            if entry is None:
-                record["files"].append({"from": relative, "to": target, **info})
-            else:
-                entry.update(reunited_hash=old_hash, applied_identity=info["identity"])
-            content = vault.read(old)
-            if vault.digest(content) != old_hash:
-                raise ValueError("The old copy changed during read")
-            self._backup(content)
-            reunion = {"from": relative, "to": target, "old": old_hash, "kept": old_hash,
-                       "identity": info["identity"], "status": "pending"}
-            record["reunions"].append(reunion)
-            self._save(record)
-            if new.parent != self.root:
-                self._mkdir(self._rel(new.parent), record)
-            _transfer(old, new, old_hash)
-            reunion["status"] = "completed"
-            self._save(record)
-            return "filled missing file"
-        if not record["label"] or old == self._path(record["from"]):
-            raise ValueError("Both copies exist; user decision required")
-        _check_temps(new.parent)
-        _quiet(new)
-        old_page, old_meta = _sidecar(old, CaptureBudget())
-        new_page, new_meta = _sidecar(new, CaptureBudget())
-        same = (not old_meta and not new_meta and (old_page["dev"], old_page["page"]) ==
-                (new_page["dev"], new_page["page"]))
-        if not same or old_page["rev"] == new_page["rev"]:
-            raise ValueError("Both copies exist; user decision required")
-        use_old = old_page["rev"] > new_page["rev"]
-        old_data, new_data = vault.read(old), vault.read(new)
-        if vault.digest(old_data) != old_hash or vault.digest(new_data) != new_hash:
-            raise ValueError("A sidecar changed during comparison")
-        self._backup(old_data)
-        self._backup(new_data)
-        kept = old_hash if use_old else new_hash
-        for entry in record["files"]:
-            if entry["from"] == relative:
-                entry["reunited_hash"] = kept
-                break
-        reunion = {"from": relative, "to": target, "old": old_hash, "kept": kept, "previous": new_hash,
-                   "identity": info["identity"], "status": "pending"}
-        record["reunions"].append(reunion)
-        self._save(record)
-        if use_old:
-            _replace_edit(new, old_data, new_hash, record["id"])
-        _unlink(old, old_hash)
-        reunion["status"] = "completed"
-        self._save(record)
-        return "kept higher page revision"
-
-    def reunite(self, receipt):
-        with self._lock(False):
-            record = self._record(receipt)
-            if record["phase"] != "filed":
-                raise ValueError("Reunite requires a completed filing")
-            moved, waiting = [], []
-            for relative, target in _late_paths(self.root, record).items():
-                try:
-                    because = self._reunite_one(record, self._path(relative), self._path(target))
-                    moved.append({"from": relative, "to": target, "because": because})
-                except (ValueError, OSError, zlib.error) as error:
-                    waiting.append({"path": relative, "reason": str(error)[:400]})
-            result = {"id": receipt}
-            _cap(result, "reunited", moved)
-            _cap(result, "waiting", waiting)
-            return result
+            return self._undo(self._record(receipt))
 
 
-def _late_paths(root, record):
-    found = {}
-    for entry in record["files"]:
-        try:
-            if check_node(vault.within(root, entry["from"])) is not None:
-                found[entry["from"]] = entry["to"]
-        except ValueError:
-            found[entry["from"]] = entry["to"]  # Report a replacement link without following it.
-    source, target = root / record["from"], root / record["to"]
-    if source.parent != target.parent and record["label"]:
-        try:
-            _, extra = _owned_paths(root, source, record["label"])
-        except (ValueError, OSError):
-            extra = []
-            relative = source.parent / "Pages" / record["label"]
-            found[relative.relative_to(root).as_posix()] = (target.parent / "Pages" /
-                                                           record["label"]).relative_to(root).as_posix()
-        for path in extra:
-            relative = path.relative_to(root).as_posix()
-            found[relative] = (target.parent / path.relative_to(source.parent)).relative_to(root).as_posix()
-    return dict(sorted(found.items()))
-
+# --- what sync reports -------------------------------------------------------------------------
 
 def late_edits(root, state_dir=DEFAULT_STATE):
-    """Read the completed journals and find files reappearing in their old places."""
+    """Page files of a filed notebook that appeared again at its old place."""
     root = vault.vault_root(root)
-    return {record["id"]: list(found) for record in _history(_state(root, state_dir))
-            if record["phase"] == "filed" and (found := _late_paths(root, record))}
+    found = {}
+    for record in _history(_state(root, state_dir)):
+        old, new = PurePosixPath(record["from"]), PurePosixPath(record["to"])
+        if record["phase"] != "filed" or not record["label"] or old.parent == new.parent:
+            continue
+        pages = PurePosixPath("Pages") / record["label"]
+        if not ((root / new).exists() or (root / new.parent / pages).is_dir()):
+            continue  # the notebook was moved back, so these are not second copies
+        try:
+            home = vault.within(root, (old.parent / pages).as_posix())
+        except ValueError:
+            continue
+        if files := sorted(path.relative_to(root).as_posix() for path in home.rglob("*")
+                           if path.is_file() and not _transient(path.name)):
+            found[record["id"]] = files
+    return found
+
+
+def unfinished(root, state_dir=DEFAULT_STATE):
+    """Interrupted moves and undos as ID to source. Empty while a filing run holds the lock."""
+    state = _state(vault.vault_root(root), state_dir)
+    found = {record["id"]: record["from"] for record in filter(_unfinished, _history(state))}
+    if found:
+        try:
+            with vault.lock(state / ".lock"):
+                pass
+        except ValueError:
+            return {}
+    return found
+
+
+def sync_items(root, state_dir):
+    """The filing items of a sync report: kind, subject, members, detail and action."""
+    items = []
+    if found := unfinished(root, state_dir):
+        members = [f"{COMMAND} undo {receipt} ({source})" for receipt, source in found.items()]
+        items.append(("unfinished_filing", "vault", members, "A filing move or undo was interrupted.",
+                      f"Run the command shown for each entry: `{COMMAND} undo ID`."))
+    if late := late_edits(root, state_dir):
+        members = [f"{receipt}: {relative}" for receipt, files in late.items() for relative in files]
+        items.append(("late_edits", "vault", members,
+                      "Pages of a filed notebook appeared at its old place again. Both copies exist and nothing "
+                      "was changed.", "Tell the user, who decides which copy to keep. Or accept."))
+    return items
+
+
+def _relative(root, value):
+    path = Path(value)
+    relative = path.relative_to(root).as_posix() if path.is_absolute() else os.fspath(value).replace("\\", "/")
+    vault.within(root, relative)
+    return relative
 
 
 def dispatch(args):
@@ -1321,17 +1166,17 @@ def dispatch(args):
         raise ValueError(f"Not an Obsidian vault: {chosen}")
     with store.connect(args.kag_db) as db:
         sources = store._sources(db)
-        root = sync._vault(db, sources, chosen)
+        root, lost, _ = sync._vault(sources, chosen, sync._settings(db))
+    if lost:
+        raise ValueError(f"The vault is not where it was: {lost}. Run `python scripts/workspace.py sync` first.")
     if root is None:
         raise ValueError("No Obsidian vault found. Use --vault or run sync with --vault once.")
     filing = Filing(root, args.state_dir, sources)
     if args.action == "auto":
-        return filing.auto(dry_run=args.dry_run)
+        return filing.auto(dry_run=args.dry_run, tablet_synced=args.tablet_synced, offset=args.offset)
     if args.action == "move":
         return filing.move(args.source, args.dest_folder, reason=args.reason, name=args.name,
-                           asked=args.asked, dry_run=args.dry_run)
+                           asked=args.asked, tablet_synced=args.tablet_synced, dry_run=args.dry_run)
     if args.action == "list":
-        return filing.list(args.limit)
-    if args.action == "undo":
-        return filing.undo(args.id)
-    return filing.reunite(args.id)
+        return filing.list(args.limit, args.offset)
+    return filing.undo(args.id)

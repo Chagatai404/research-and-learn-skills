@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -86,6 +87,19 @@ class LinkingTests(KnowledgeTestBase):
         self.assertNotIn("frank.md", {locator for _, locator, _ in found})
         # One-letter alias "H" and the common word "function" are never linked on.
         self.assertFalse({alias for _, _, alias in found} & {"H", "function"})
+
+    def test_linking_reads_only_chunks_that_can_contain_a_name(self):
+        # A large index once took many minutes, because each document scanned the whole chunk table.
+        for number in range(60):
+            self.write("QC", f"other{number}.md", QUBIT)
+        self.write("QC", "a.md", HADAMARD)
+        self.register("QC")
+        self.ingest()
+        self.admit(("had", "Hadamard gate", []))
+        with patch.object(knowledge, "fold_tokens", wraps=knowledge.fold_tokens) as read:
+            stats = knowledge.link(self.kag, self.profile)
+        self.assertEqual((stats["relinked_documents"], stats["mentions_added"]), (61, 1))
+        self.assertLess(read.call_count, 10)
 
     def test_incremental_relinking(self):
         self.write("QC", "a.md", HADAMARD)

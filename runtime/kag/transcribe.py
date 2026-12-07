@@ -134,6 +134,21 @@ def _current(db, key):
     ).fetchone()
 
 
+def restore_cached(db, document, relpath):
+    """Apply transcriptions submitted while the document was missing."""
+    for row in db.execute(
+        """SELECT t.*, p.page FROM transcribe_page p JOIN transcript_current c ON c.page_key = p.page_key
+           JOIN transcript t ON t.id = c.transcript JOIN page ON page.document = p.document AND page.page = p.page
+           WHERE p.document = ? AND (page.needs_transcription = 1 OR t.blank != NOT EXISTS (
+               SELECT 1 FROM transcript_chunk tc WHERE tc.document = p.document AND tc.page = p.page
+           ) OR EXISTS (
+               SELECT 1 FROM transcript_chunk tc WHERE tc.document = p.document AND tc.page = p.page
+               AND tc.transcript != t.id
+           ))""", (document,)
+    ).fetchall():
+        _activate_page(db, document, row["page"], store._locator(relpath, "pdf", row["page"]), row)
+
+
 def _excluded(name):
     return any(fnmatch.fnmatchcase(name.casefold(), pattern) for pattern in paths.HARD_FILES)
 
@@ -295,12 +310,12 @@ def next_batch(path, scope_id=None, limit=10, out=None):
         except ValueError as exc:
             raise ValueError(str(exc).replace("KAG database", "Transcription output")) from exc
         rows = db.execute(
-            """WITH candidates AS (
+            f"""WITH candidates AS (
                    SELECT t.page_key, t.document, t.page, d.relpath, d.kind, d.sha256, s.root, s.scope_id,
                           row_number() OVER (PARTITION BY t.page_key ORDER BY t.document, t.page) AS position
                    FROM transcribe_page t JOIN page p ON t.document = p.document AND t.page = p.page
                    JOIN document d ON d.id = t.document JOIN source s ON s.id = d.source
-                   WHERE p.needs_transcription = 1 AND (? IS NULL OR s.scope_id = ?)
+                   WHERE p.needs_transcription = 1 AND {store.active(db)} AND (? IS NULL OR s.scope_id = ?)
                        AND NOT EXISTS (SELECT 1 FROM transcript_current c WHERE c.page_key = t.page_key)
                ) SELECT * FROM candidates WHERE position = 1 ORDER BY document, page LIMIT ?""",
             (scope_id, scope_id, limit),
@@ -362,11 +377,11 @@ def submit(path, file, engine, replace=False):
             key, text, blank, confidence = (entry[field] for field in ("page_key", "text", "blank", "confidence"))
             exported = db.execute("SELECT prompt_version FROM transcribe_export WHERE page_key = ?", (key,)).fetchone()
             pages = db.execute(
-                """SELECT t.document, t.page, d.relpath FROM transcribe_page t
-                   JOIN document d ON d.id = t.document WHERE t.page_key = ?""", (key,)
+                f"""SELECT t.document, t.page, d.relpath FROM transcribe_page t
+                   JOIN document d ON d.id = t.document WHERE t.page_key = ? AND {store.active(db)}""", (key,)
             ).fetchall()
-            if not exported or not pages:
-                raise ValueError(f"Unknown or no longer indexed transcription page key: {key}")
+            if not exported:
+                raise ValueError(f"Unknown transcription page key: {key}")
             prompt = exported["prompt_version"]
             previous = _current(db, key)
             same_text = previous and previous["text"] == text and previous["blank"] == blank
@@ -406,7 +421,8 @@ def status(path):
         rows = db.execute(
             f"""SELECT s.scope_kind, s.scope_id, coalesce(sum(p.needs_transcription), 0) AS pending,
                        sum({done}) AS done
-                FROM source s LEFT JOIN document d ON s.id = d.source LEFT JOIN page p ON p.document = d.id
+                FROM source s LEFT JOIN document d ON s.id = d.source AND {store.active(db)}
+                LEFT JOIN page p ON p.document = d.id
                 GROUP BY s.scope_kind, s.scope_id ORDER BY s.scope_kind, s.scope_id"""
         ).fetchall()
         return {"scopes": [dict(row) for row in rows],

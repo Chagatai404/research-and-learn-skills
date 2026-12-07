@@ -74,14 +74,32 @@ would want to know: moved folders, notes without a place, broken links and
 conflict copies. Use it for daily work; [session start](session-start.md)
 explains the result. `kag ingest` is the lower-level command.
 
-Nothing is dropped because a folder cannot be found. A missing source folder
-keeps its rows and is listed under `unavailable`. If every file of a source
-disappears, or at least 10 files and more than a quarter of it, the removal is
-listed under `held_removals` until `--confirm-removals SOURCE_ID`. `sync`
-recognises a folder that was renamed or moved on the same drive and follows it.
-For any other move, use `kag sources relocate ID NEW_PATH`, which keeps the
-indexed text and transcripts. Lock files, partial downloads and Syncthing
-conflict copies are not indexed.
+When a file disappears from a readable source, search, linking, counts and
+transcription skip its document. The index retains its text, pages and links
+for 60 days. The same content can return anywhere in that source without
+extraction. When the source can be read, ingestion purges expired missing
+documents. Cached transcripts survive purges and source removal. A missing or
+unreadable source folder keeps the index as it was. If all active files in a
+source disappear, or at least ten and more than a quarter, `sync` adds
+`many_files_gone` under `changes`.
+
+Use this version for writes to an upgraded index. Earlier versions may delete
+rows that this version retains.
+
+`sync` follows a folder move on the same drive when its identity matches and
+it still contains a known file with the same name and size. It follows swapped
+folders together and skips trash and system folders. At the registered path,
+`sync` and `kag ingest` accept the original identity or a folder with at least
+half of the known relative paths and sizes, including recently missing files.
+An empty source can accept any folder. A folder known to belong to another
+source requires explicit relocation, even if its files have matching names
+and sizes. When a different folder is at the path,
+`sync` reports `folder_replaced` and preserves search for the previous content.
+Use `python scripts/workspace.py kag sources relocate SOURCE_ID "NEW_PATH"`
+to follow the original. Add `--force` to explicitly attach a replacement,
+including at the same path. Sources with errors are reported and other sources
+continue indexing. Lock files, partial downloads and Syncthing conflict copies
+are skipped.
 
 Ingest checks file size, modification time and, where the platform records a
 change time, the inode change time (`ctime`) before hashing, which catches a

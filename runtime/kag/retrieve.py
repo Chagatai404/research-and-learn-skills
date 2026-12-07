@@ -76,7 +76,7 @@ def _select(db):
 def _lexical(db, terms, scope_id, pool):
     if not terms:
         return []
-    scope = " AND s.scope_id = ?" if scope_id is not None else ""
+    scope = " AND " + store.active(db) + (" AND s.scope_id = ?" if scope_id is not None else "")
     extra = (scope_id,) if scope_id is not None else ()
     if store._fts_enabled(db):
         query = " OR ".join(f'"{term}"' for term in terms)
@@ -96,7 +96,7 @@ def _linked(db, node_id, scope_id, terms, pool):
     """Passages mentioning a node, best overlap with the question terms first."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'kag_mention'").fetchone():
         return []
-    scope = " AND s.scope_id = ?" if scope_id is not None else ""
+    scope = " AND " + store.active(db) + (" AND s.scope_id = ?" if scope_id is not None else "")
     rows = db.execute(
         f"{_select(db)} JOIN kag_mention m ON m.chunk = chunk.rowid AND m.document = d.id "
         f"WHERE m.node = ?{scope} GROUP BY chunk.rowid",

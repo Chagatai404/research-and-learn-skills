@@ -76,7 +76,8 @@ def is_link(info) -> bool:
     )
 
 
-def walk(root: Path, include, exclude, formats, on_error, on_protected=lambda relpath: None):
+def walk(root: Path, include, exclude, formats, on_error, on_protected=lambda relpath: None,
+         on_conflict=lambda relpath: None):
     explicitly_included = {part.casefold() for glob in include for part in glob.split("/")}
     pending = [root]
     while pending:
@@ -98,6 +99,8 @@ def walk(root: Path, include, exclude, formats, on_error, on_protected=lambda re
                         if entry.is_dir(follow_symlinks=False):
                             if not name.startswith(".") or name in explicitly_included:
                                 pending.append(path)
+                        elif fnmatch.fnmatchcase(name, "*.sync-conflict-*"):
+                            on_conflict(relpath)
                         elif (suffix in formats and (not include or matches(relpath, include))
                               and not any(fnmatch.fnmatchcase(name, p) for p in TRANSIENT_FILES)):
                             if any(fnmatch.fnmatchcase(name, p) for p in HARD_FILES):

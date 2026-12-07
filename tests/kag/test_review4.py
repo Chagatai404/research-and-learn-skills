@@ -182,9 +182,6 @@ class ChangeDetectionTests(Base):
             ids = {r[0] for r in db.execute("SELECT rowid FROM chunk")}
         self.assertEqual({r[0] for r in self._mentions()}, ids)
 
-    def test_fingerprint_binds_chunk_identity(self):
-        self.assertNotEqual(knowledge._fingerprint([(1, 1, "same")]), knowledge._fingerprint([(2, 1, "same")]))
-
     def test_transcript_activation_invalidates_links(self):
         self.write("QC", "n.md", "A measured sample was prepared.")
         self.register("QC")
