@@ -5,6 +5,8 @@ description: Design, review or execute a bounded, reproducible scientific experi
 
 # Experiment
 
+Once per session, before using the user's local material, run `python scripts/workspace.py sync` from the plugin root and follow [session start](../../references/session-start.md). Search that material with `workspace.py retrieve` instead of reading folders. Skip this inside a host application that supplies the context itself.
+
 Use versioned plan, approvals, controlled execution and run provenance; separate scientific results from learner evidence.
 
 Read [portable integration contract](../../references/integration/README.md) and relevant existing [teaching contracts](../../references/teaching-contracts.md) or [method lenses](../../references/methods.md). Work normally in chat/notes when no structured request is provided. For a host-supplied portable envelope, return only the requested structured result under the registered input/output schemas; do not infer permissions or mutate canonical records.

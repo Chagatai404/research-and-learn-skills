@@ -5,6 +5,8 @@ description: Extract and reconcile source-grounded concepts, measurable capabili
 
 # Concept Map
 
+Once per session, before using the user's local material, run `python scripts/workspace.py sync` from the plugin root and follow [session start](../../references/session-start.md). Search that material with `workspace.py retrieve` instead of reading folders. Skip this inside a host application that supplies the context itself.
+
 Extract concepts and capabilities with evidence locators; distinguish required dependencies from related ideas. Resolve aliases against supplied IDs. Return proposals and unresolved ambiguities, not a committed graph.
 
 Read [portable integration contract](../../references/integration/README.md) and relevant existing [teaching contracts](../../references/teaching-contracts.md) or [method lenses](../../references/methods.md). Work normally in chat/notes when no structured request is provided. For a host-supplied portable envelope, return only the requested structured result under the registered input/output schemas; do not infer permissions or mutate canonical records.

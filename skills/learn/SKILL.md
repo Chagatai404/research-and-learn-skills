@@ -5,6 +5,8 @@ description: Teach, probe, quiz or review a university course, independent subje
 
 # Learn
 
+Once per session, before using the user's local material, run `python scripts/workspace.py sync` from the plugin root and follow [session start](../../references/session-start.md). Search that material with `workspace.py retrieve` instead of reading folders. Skip this inside a host application that supplies the context itself.
+
 Read [teaching contracts](../../references/teaching-contracts.md) and [study notes](../../references/study-notes.md). Use the local learner profile through `python scripts/profile.py --help` from the installed plugin root. Read subcommand help before use. Resolve the same existing learner profile on every host. A tool-capable Ollama host uses these same files and helper.
 
 1. Identify the target capability, active note section and relevant prerequisite ancestry. Consult existing scoped evidence and the next due review. Prefer one upstream gap that actually changes the route to this goal. A stale success merits a retrieval check. Add a capability only if tracking it separately changes teaching, assessment or routing. Reuse existing aliases and record why each prerequisite is necessary.

@@ -5,6 +5,8 @@ description: Convert visible handwritten technical or mathematical notes into fa
 
 # Notes to LaTeX
 
+Once per session, before using the user's local material, run `python scripts/workspace.py sync` from the plugin root and follow [session start](../../references/session-start.md). Search that material with `workspace.py retrieve` instead of reading folders. Skip this inside a host application that supplies the context itself.
+
 Read the [transcription protocol](PROTOCOL.md).
 
 1. Inspect the available handwritten pages with the host's vision/document tools.
