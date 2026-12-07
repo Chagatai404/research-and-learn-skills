@@ -104,7 +104,7 @@ def _born_since(path, first):
 def inbox_place(root, relative, first=None):
     """Whether a vault-relative file is in one of the user's filing inboxes.
 
-    With the record of the first use, an older file at the vault root is not.
+    With the record of the first use, an older file or notebook folder at the vault root is not.
     """
     parts = PurePosixPath(relative).parts
     if not parts or any(_protected(part) for part in parts) or "pages" in map(_key, parts[:-1]):
@@ -117,7 +117,8 @@ def inbox_place(root, relative, first=None):
     canonical = {PROJECTS.casefold(), "02 knowledge", "03 sources", "04 decisions", "05 daily"}
     if len(parts) == 2 and top not in canonical and _notebook(parts[-1]):
         try:
-            return _standalone(vault.within(Path(root), relative))
+            path = vault.within(Path(root), relative)
+            return _standalone(path) and (first is None or _born_since(path, first))
         except (OSError, ValueError):
             return False
     return False
@@ -428,11 +429,8 @@ def _has_code(text, letters, digits):
 
 
 def _full_name(label, name):
-    """A folder name of two or more words anywhere, or a single word set off before a separator."""
-    if len(name.split()) >= 2:
-        return _has(label, name)
-    parts = SEPARATOR.split(label, maxsplit=1)
-    return len(parts) == 2 and _key(parts[0].strip()) == _key(name)
+    """The folder name set off before a separator, or alone. Elsewhere it may be ordinary words."""
+    return _key(SEPARATOR.split(label, maxsplit=1)[0].strip()) == _key(name)
 
 
 def _note_name(path):
@@ -574,12 +572,12 @@ class Filing:
         return path.relative_to(self.root).as_posix()
 
     def _first_use(self, dry_run):
-        """When filing was first used here, and which files were at the vault root by then."""
+        """When filing was first used here, and which files and notebook folders were at the vault root by then."""
         first = _read_first_use(self.state)
         if first is None and not dry_run:
-            with os.scandir(self.root) as entries:
-                present = [(entry.name, _identity(os.stat(entry.path, follow_symlinks=False)))
-                           for entry in entries if entry.is_file(follow_symlinks=False)]
+            notebooks = (path for path in self.root.glob("*/*" + NOTEBOOK) if inbox_place(self.root, self._rel(path)))
+            present = [(path.name, _identity(os.stat(path, follow_symlinks=False)))
+                       for path in (*self.root.iterdir(), *notebooks) if path.is_file() and not path.is_symlink()]
             first = {"at": time.time_ns(), "names": [_key(name) for name, _ in present],
                      "identities": [identity for _, identity in present]}
             vault.write(self.state / "first-use.json", vault.json_bytes(first), None)
@@ -587,7 +585,8 @@ class Filing:
 
     def _inbox(self, relative, first):
         """An inbox place; before the first use nothing at the vault root counts."""
-        return ("/" in relative or first is not None) and inbox_place(self.root, relative, first)
+        named = _key(relative.split("/")[0]) in INBOXES | {PROJECTS.casefold()}
+        return (named or first is not None) and inbox_place(self.root, relative, first)
 
     def _save(self, record, *, new=False):
         path = self.state / f"{record['id']}.json"

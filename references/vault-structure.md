@@ -54,11 +54,11 @@ The `rl_*` properties are reserved for notes generated under `Research and Learn
 
 ## Filing
 
-**Inbox places:** `00 Inbox/` and `FineNotes inbox/` at any depth, loose files directly in `01 Projects/`, a notebook alone in its own folder at the vault root, and files at the vault root. A root file counts only if it was created after filing was first used in this vault; older root files stay where they are, and after that first use `sync` no longer lists them.
+**Inbox places:** `00 Inbox/` and `FineNotes inbox/` at any depth, loose files directly in `01 Projects/`, a notebook alone in its own folder at the vault root, and files at the vault root. A root file or root notebook counts only if it was created after filing was first used in this vault; older ones stay where they are, and after that first use `sync` no longer lists them.
 
 **What filing changes:** the file's place; missing `type` and `course` or `project` properties; and wiki links, embeds and canvas file cards that give the old full vault path. Nothing else. It never rewrites Markdown links.
 
-**What is certain:** a `course` or `project` property linking to an attached vault folder; a course code such as `QC101` or `MATH 120` in the file name or title; the full folder name there (a one-word name only before ` - ` or `:`); a notebook's PDF background in one course folder; a `YYYY-MM-DD` file name; `type: decision`, `paper`, or `concept` with an existing domain. Anything else is a question.
+**What is certain:** a `course` or `project` property linking to an attached vault folder; a course code such as `QC101` or `MATH 120` in the file name or title; the folder name at the start of it, before ` - ` or `:` (`Ilimni - ideas`); a notebook's PDF background in one course folder; a `YYYY-MM-DD` file name; `type: decision`, `paper`, or `concept` with an existing domain. Anything else is a question.
 
 **Commands:**
 

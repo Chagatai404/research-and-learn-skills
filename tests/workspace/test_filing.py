@@ -155,6 +155,15 @@ class PlaceTests(Vault):
         self.assertFalse((self.root / "Tablet Notebook").exists())
         self.assertTrue((self.root / "00 Inbox").is_dir() and (self.root / "FineNotes inbox").is_dir())
 
+    def test_an_older_notebook_folder_at_the_root_is_left_alone(self):
+        self.notebook("Personal/QC101 Sketch.notebook.md", "old")
+        time.sleep(0.05)
+        self.filer().auto()  # the first use, after the notebook existed
+        before = self.tree()
+        report = self.filer().auto(tablet_synced=True)
+        self.assertEqual((report["filed"], report.get("ready_notebooks", [])), ([], []))
+        self.assertEqual(self.tree(), before)
+
     def test_older_root_files_are_never_touched_or_reported(self):
         old = ("README.md", "Project Inventory.md", "Ilimni - roadmap.md", "2026-01-02.md", "QC101 dashboard.md")
         for name in old:
@@ -226,7 +235,7 @@ class PlaceTests(Vault):
                  "00 Inbox/QC 101 spaced.md": ("", f"{COURSE}/Notes"),
                  "00 Inbox/MATH120 limits.md": ("", f"{MATH}/Notes"),
                  "00 Inbox/MATH 120 series.md": ("", f"{MATH}/Notes"),
-                 "00 Inbox/Titled.md": ("# Énergie Études meeting\n", f"{PROJECT}/Notes"),
+                 "00 Inbox/Titled.md": ("# Énergie Études - meeting\n", f"{PROJECT}/Notes"),
                  "00 Inbox/Ilimni - plan.md": ("", f"{ILIMNI}/Notes"),
                  "00 Inbox/Prefixed.md": ("# Ilimni: launch\n", f"{ILIMNI}/Notes"),
                  "00 Inbox/Linked.md": (f'---\ncourse: "[[{COURSE}/QC101 Kuantum Çalışmaları]]"\ntype: lecture\n---\n',
@@ -245,6 +254,18 @@ class PlaceTests(Vault):
         self.assertEqual(self.targets(report),
                          {f"{folder}/{Path(source).name}" for source, (_, folder) in cases.items()})
         self.assertEqual(set(self.undecided(report)), {"00 Inbox/2026-02-30.md", "00 Inbox/Domain missing.md"})
+
+    def test_a_folder_name_inside_an_ordinary_title_is_only_a_candidate(self):
+        name = Path(PROJECT).name
+        titles = (f"{name} meeting venue", f"My {name} job interview", "About Ilimni and others")
+        for title in titles:
+            self.put(f"00 Inbox/{title}.md", "Text")
+        before = self.tree()
+        report = self.filer().auto()
+        self.assertEqual(report["filed"], [])
+        self.assertEqual(set(self.undecided(report)), {f"00 Inbox/{title}.md" for title in titles})
+        self.assertEqual(self.undecided(report)[f"00 Inbox/{titles[0]}.md"]["candidates"], [f"{PROJECT}/Notes"])
+        self.assertEqual(self.tree(), before)
 
     def test_latex_html_and_referenced_documents_wait_for_the_user(self):
         self.put("00 Inbox/QC101 hw.tex", "\\input{preamble}\n\\includegraphics{fig1}\n")
