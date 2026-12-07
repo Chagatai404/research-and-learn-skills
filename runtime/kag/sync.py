@@ -23,7 +23,9 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS sync_accepted (
         item TEXT NOT NULL, member TEXT NOT NULL, accepted TEXT NOT NULL, PRIMARY KEY (item, member)
     )""",
+    # Names printed one by one, which the user can accept, and everything a printed item stood for.
     "CREATE TABLE IF NOT EXISTS sync_reported (item TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY (item, member))",
+    "CREATE TABLE IF NOT EXISTS sync_described (item TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY (item, member))",
     "CREATE TABLE IF NOT EXISTS sync_setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     # Link targets that resolved at some sync, so a note not written yet is never called broken.
     """CREATE TABLE IF NOT EXISTS sync_link (
@@ -574,7 +576,8 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
                                "Compare both versions with the user before resolving the conflict."))
     accepted_now, remaining = _accept(kag_db, items, accept) if accept else ({}, {})
     with store.connect(kag_db) as db:
-        accepted, reported = _remembered(db, "sync_accepted"), _remembered(db, "sync_reported")
+        accepted, reported, described = (_remembered(db, table)
+                                         for table in ("sync_accepted", "sync_reported", "sync_described"))
 
     attention, waiting, current = [], {}, set()
     for item in items:
@@ -583,19 +586,24 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
         urgent = item["kind"] in URGENT
         if not urgent:
             members = members - accepted.get(item["id"], set())
-        fresh = members - reported.get(item["id"], set())
+        fresh = members - (set() if item["id"] in accept else described.get(item["id"], set()))  # accepting shows the rest
         if not members:
             continue
         if everything or urgent or fresh:
             listed = sorted(members if everything or urgent and not fresh else fresh)
             names_shown = listed if everything else listed[:SHOWN]
-            attention.append((not fresh, {**item, "names": _names(listed, None if everything else SHOWN)}, names_shown))
+            attention.append((not fresh, {**item, "names": _names(listed, None if everything else SHOWN)},
+                              names_shown, listed))
         else:
             waiting[item["kind"]] = waiting.get(item["kind"], 0) + len(members)
     attention.sort(key=lambda entry: entry[0])  # what was never shown goes first, so the limit cannot starve it
     shown = attention if everything else attention[:MAX_ITEMS]
-    before = {(key, member) for key, members in reported.items() for member in members}
-    now = (before & current) | {(item["id"], member) for _, item, members in shown for member in members}
+    memory = {}
+    for table, known, part in (("sync_reported", reported, 2), ("sync_described", described, 3)):
+        before = {(key, member) for key, members in known.items() for member in members}
+        now = (before & current) | {(entry[1]["id"], member) for entry in shown for member in entry[part]}
+        if now != before:
+            memory[table] = now
 
     if not dry_run:
         remember = {}
@@ -607,12 +615,12 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
             if renamed and settings.get("vault"):
                 remember["vault"] = str(vault)
         remember = {key: value for key, value in remember.items() if settings.get(key) != value}
-        if remember or now != before or links != linked_before:
+        if remember or memory or links != linked_before:
             with store.connect(kag_db, write=True) as db:
                 db.executemany("INSERT OR REPLACE INTO sync_setting VALUES (?, ?)", remember.items())
-                if now != before:
-                    db.execute("DELETE FROM sync_reported")  # a settled item that returns is described again
-                    db.executemany("INSERT INTO sync_reported VALUES (?, ?)", now)
+                for table, now in memory.items():
+                    db.execute(f"DELETE FROM {table}")  # a settled item that returns is described again
+                    db.executemany(f"INSERT INTO {table} VALUES (?, ?)", now)
                 db.executemany("DELETE FROM sync_link WHERE note = ? AND target = ?",
                                ((note, target) for note, target, _ in linked_before - links))
                 db.executemany("INSERT OR IGNORE INTO sync_link VALUES (?, ?, ?)", links - linked_before)
@@ -634,7 +642,7 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
     if result["protected_names"]:
         report["skipped_credential_names"] = _names(result["protected_names"], None if everything else SHOWN)
     if attention:
-        report["attention"] = [item for _, item, _ in shown]
+        report["attention"] = [entry[1] for entry in shown]
         if len(attention) > len(shown):
             report["more_attention"] = len(attention) - len(shown)
     if waiting:

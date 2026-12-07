@@ -632,6 +632,15 @@ class AcceptanceTests(SafetyCase):  # I2 and I3
         self.assertEqual(report["accepted"], {item["id"]: 9})
         self.assertNotIn("still_open", report)
 
+    def test_a_long_item_is_described_once_and_not_continued_in_every_session(self):
+        for number in range(9):
+            self.write(self.vault / "00 Inbox" / f"idea{number}.md", "loose")
+        self.assertEqual(self.item(self.run_sync(), "unfiled_notes")["names"][-1], "and 4 more")
+        report = self.run_sync()
+        self.assertEqual((report["status"], report["still_open"]), ("clean", {"unfiled_notes": 9}))
+        self.write(self.vault / "00 Inbox" / "new.md", "loose")
+        self.assertEqual(self.item(self.run_sync(), "unfiled_notes")["names"], ["00 Inbox/new.md"])
+
     def test_broken_links_show_each_name_before_it_can_be_accepted(self):
         for number in range(9):
             self.write(self.vault / "targets" / f"target{number}.md", "resolved")
