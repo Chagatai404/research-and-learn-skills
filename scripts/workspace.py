@@ -329,7 +329,7 @@ def main(argv=None):
         if args.cmd == "kag":
             from runtime.kag import commands as kag_commands
             result = kag_commands.dispatch(args)
-        elif args.cmd in ("retrieve", "kag-link", "kag-propose"):
+        elif args.cmd in ("retrieve", "kag-link", "kag-propose", "sync"):
             from runtime.kag import knowledge_commands
             result = knowledge_commands.dispatch(args)
         elif args.cmd == "project" and getattr(args, "projection", None):

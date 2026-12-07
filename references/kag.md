@@ -69,6 +69,20 @@ are counted in `status`. A PDF with a majority of sparse pages is marked
 `needs_transcription`. Ingest indexes the text layer and queues sparse pages
 for transcription.
 
+`workspace.py sync` runs this refresh for every source, and adds what a person
+would want to know: moved folders, notes without a place, broken links and
+conflict copies. Use it for daily work; [session start](session-start.md)
+explains the result. `kag ingest` is the lower-level command.
+
+Nothing is dropped because a folder cannot be found. A missing source folder
+keeps its rows and is listed under `unavailable`. If every file of a source
+disappears, or at least 10 files and more than a quarter of it, the removal is
+listed under `held_removals` until `--confirm-removals SOURCE_ID`. `sync`
+recognises a folder that was renamed or moved on the same drive and follows it.
+For any other move, use `kag sources relocate ID NEW_PATH`, which keeps the
+indexed text and transcripts. Lock files, partial downloads and Syncthing
+conflict copies are not indexed.
+
 Ingest checks file size, modification time and, where the platform records a
 change time, the inode change time (`ctime`) before hashing, which catches a
 same-size edit whose modification time was restored. Windows records only a

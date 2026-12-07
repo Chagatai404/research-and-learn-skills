@@ -75,6 +75,8 @@ def _initialize(db):
             db.execute("CREATE INDEX chunk_document ON chunk(document)")
     if "ctime" not in {row[1] for row in db.execute("PRAGMA table_info(document)")}:
         db.execute("ALTER TABLE document ADD COLUMN ctime INTEGER")  # additive; NULL means unknown
+    if "identity" not in {row[1] for row in db.execute("PRAGMA table_info(source)")}:
+        db.execute("ALTER TABLE source ADD COLUMN identity TEXT")  # additive; recognises a moved folder
     transcribe.initialize(db)
 
 
@@ -119,6 +121,17 @@ def connect(path, *, write=False, new_root=None):
 
 def _source_dict(row):
     return {**dict(row), "include": json.loads(row["include"]), "exclude": json.loads(row["exclude"])}
+
+
+def folder_identity(path):
+    """Device and file number of a folder, which survive a rename or a move on the same drive."""
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or paths.is_link(info) or not info.st_ino:
+        return None
+    return f"{info.st_dev}:{info.st_ino}"
 
 
 def _sources(db):
@@ -185,6 +198,36 @@ def add_source(path, root, scope_kind, scope_id, include=(), exclude=()):
 def list_sources(path):
     with connect(path) as db:
         return {"sources": _sources(db)}
+
+
+def content_match(db, source_id, folder, sample=40):
+    """Share of a source's known files that exist in ``folder`` with the same size."""
+    rows = db.execute("SELECT relpath, size FROM document WHERE source = ? AND size IS NOT NULL "
+                      "ORDER BY relpath LIMIT ?", (source_id, sample)).fetchall()
+    found = 0
+    for row in rows:
+        try:
+            found += (Path(folder) / row["relpath"]).stat().st_size == row["size"]
+        except OSError:
+            pass
+    return (found / len(rows) if rows else None), len(rows)
+
+
+def relocate_source(path, selector, new_root, force=False):
+    """Point a source at the folder's new place. Indexed text and transcripts are kept."""
+    root = chosen_path(Path(new_root).expanduser())
+    paths.validate_root(root)
+    with connect(path, write=True, new_root=root) as db:
+        source = _select_source(db, selector)
+        if any(Path(other["root"]) == root for other in _sources(db)):
+            raise ValueError(f"Source is already registered: {root}")
+        share, _ = content_match(db, source["id"], root)
+        if share is not None and share < 0.5 and not force:
+            raise ValueError(f"Only {share:.0%} of the files known for {source['root']} are in {root}. "
+                             "Check the folder, or use --force if it really replaces the old one.")
+        db.execute("UPDATE source SET root = ?, identity = ? WHERE id = ?",
+                   (str(root), folder_identity(root), source["id"]))
+        return {"source": source["id"], "from": source["root"], "to": str(root)}
 
 
 def remove_source(path, selector):
@@ -416,14 +459,26 @@ def _matches_pdf_rule(file, relpath, pattern):
     return False
 
 
-def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False):
+def _hold_removals(gone, known):
+    """True when so much disappeared at once that it looks like an accident, not housekeeping."""
+    return gone > 0 and (gone == known or (gone >= 10 and gone * 4 > known))
+
+
+def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False, confirm_removals=(), events=None):
+    """Refresh the index. A folder that is missing keeps its rows, and a mass disappearance is held.
+
+    ``confirm_removals`` lists source IDs whose held removals may be applied. ``events`` collects
+    ``(kind, source, relpath, sha256)`` for callers that report what changed.
+    """
     started = time.perf_counter()
     path = paths.normalize(path)
     counts = dict.fromkeys(("new", "changed", "unchanged", "removed", "unsupported",
                             "needs_transcription", "errors", "extractions"), 0)
     tools = extract.detect_tools()
-    removed = []
+    removed, unavailable, held, gone = [], [], [], []
     protected = []
+    added = set()
+    confirmed = {int(item) for item in confirm_removals}
     with connect(path, write=not dry_run) as db:
         if pdf_override:
             db.execute("INSERT OR REPLACE INTO transcribe_override(pattern, mode) VALUES (?, ?)", pdf_override)
@@ -438,6 +493,13 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False)
                 old = {relpath: row for relpath, row in old.items() if row["kind"] == "pdf"
                        and _matches_pdf_rule(root / relpath, relpath, pdf_override[0])}
             inaccessible = []
+            identity = folder_identity(root)
+            if identity is None:
+                unavailable.append({"source": source_id, "scope": entry["scope_id"], "root": entry["root"]})
+                continue
+            if not dry_run and entry.get("identity") != identity:
+                db.execute("UPDATE source SET identity = ? WHERE id = ?", (identity, source_id))
+            known = len(old)
 
             def on_error(path, _reason):
                 counts["errors"] += 1
@@ -453,6 +515,7 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False)
                 except OSError as exc:
                     on_error(file, exc)
                     continue
+                before = counts["new"], counts["changed"]
                 if file.name.casefold().endswith(".notebook.md"):
                     retained = _index_notebook(db, source_id, root, file, relpath, old.get(relpath), counts, dry_run)
                 else:
@@ -463,14 +526,33 @@ def ingest(path, source=None, dry_run=False, *, pdf_override=None, rehash=False)
                                            tools, counts, dry_run, path.parent, pdf_mode, rehash)
                 if retained:
                     old.pop(relpath, None)
-            removed.extend((row["id"],) for relpath, row in old.items()
-                           if not any((root / relpath).is_relative_to(folder) for folder in inaccessible))
+                if (counts["new"], counts["changed"]) != before:
+                    kind = "new" if counts["new"] != before[0] else "changed"
+                    row = None if dry_run else db.execute(
+                        "SELECT sha256 FROM document WHERE source = ? AND relpath = ?", (source_id, relpath)).fetchone()
+                    digest = row["sha256"] if row else None
+                    if kind == "new" and digest:
+                        added.add(digest)
+                    if events is not None:
+                        events.append((kind, source_id, relpath, digest))
+            gone.append((entry, known, [row for relpath, row in old.items()
+                                        if not any((root / relpath).is_relative_to(folder) for folder in inaccessible)]))
+        for entry, known, rows in gone:  # after every source, so a file moved between folders is recognised
+            lost = [row for row in rows if not row["sha256"] or row["sha256"] not in added]
+            if entry["id"] not in confirmed and not pdf_override and _hold_removals(len(lost), known):
+                held.append({"source": entry["id"], "scope": entry["scope_id"], "root": entry["root"],
+                             "missing": len(lost), "known": known})
+                rows = [row for row in rows if row["sha256"] and row["sha256"] in added]
+            removed.extend((row["id"],) for row in rows)
+            if events is not None:
+                events.extend(("removed", entry["id"], row["relpath"], row["sha256"]) for row in rows)
         if not dry_run:
             for (document,) in removed:
                 invalidate_links(db, document)
             db.executemany("DELETE FROM chunk WHERE document = ?", removed)
             db.executemany("DELETE FROM document WHERE id = ?", removed)
-    return {**counts, "removed": len(removed), "protected_names": sorted(protected), "dry_run": dry_run,
+    return {**counts, "removed": len(removed), "protected_names": sorted(protected),
+            "unavailable": unavailable, "held_removals": held, "dry_run": dry_run,
             "seconds": round(time.perf_counter() - started, 6)}
 
 

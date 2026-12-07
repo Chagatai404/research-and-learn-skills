@@ -17,6 +17,8 @@ HARD_FILES = (
     ".git-credentials*", ".htpasswd*", "*credential*", "*secret*",
     "*.sqlite*", "*.db", "*.lock", "*.jsonl",
 )
+# Lock, partial and conflict copies that other programs make. They are never documents of their own.
+TRANSIENT_FILES = ("~$*", ".~lock.*", ".syncthing.*", "~syncthing~*", "*.sync-conflict-*")
 HARD_DIRS = {
     ".ssh", ".aws", ".gnupg", ".gpg", ".azure", ".kube", ".docker", ".gcloud", ".password-store",
     ".git", "node_modules", ".venv", "venv", "site-packages", "target", ".next",
@@ -96,7 +98,8 @@ def walk(root: Path, include, exclude, formats, on_error, on_protected=lambda re
                         if entry.is_dir(follow_symlinks=False):
                             if not name.startswith(".") or name in explicitly_included:
                                 pending.append(path)
-                        elif suffix in formats and (not include or matches(relpath, include)):
+                        elif (suffix in formats and (not include or matches(relpath, include))
+                              and not any(fnmatch.fnmatchcase(name, p) for p in TRANSIENT_FILES)):
                             if any(fnmatch.fnmatchcase(name, p) for p in HARD_FILES):
                                 on_protected(relpath)
                             else:

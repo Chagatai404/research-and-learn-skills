@@ -5,6 +5,8 @@ description: Assemble bounded, permission-filtered, purpose-specific context fro
 
 # Context Assembly
 
+Once per session, before using the user's local material, run `python scripts/workspace.py sync` from the plugin root and follow [session start](../../references/session-start.md). Search that material with `workspace.py retrieve` instead of reading folders. Skip this inside a host application that supplies the context itself.
+
 Read only authorized records; select exact relevant source versions under budget, separate private learning from shared projects, and record omissions without revealing hidden data.
 
 Read [portable integration contract](../../references/integration/README.md) and relevant existing [teaching contracts](../../references/teaching-contracts.md) or [method lenses](../../references/methods.md). Work normally in chat/notes when no structured request is provided. For a host-supplied portable envelope, return only the requested structured result under the registered input/output schemas; do not infer permissions or mutate canonical records.

@@ -53,4 +53,5 @@ The `rl_*` properties are reserved for notes generated under `Research and Learn
 - Keep an instructor's explanation, an agent's interpretation and the learner's own words clearly separate. Give a precise source locator for factual claims, and separate verified facts from hypotheses.
 - Practice prompts follow `references/study-notes.md`. Graded attempts, rubrics and session bookkeeping belong in the learner profile, never in the note.
 - No secrets, tokens or credentials anywhere in the vault.
+- [Session start](session-start.md) describes how agents notice and handle notes the user adds, moves or deletes.
 - Do not mass-move or rename existing notes. Migrate a course to this layout only on request, with a manifest and backups.

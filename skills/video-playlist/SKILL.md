@@ -5,6 +5,8 @@ description: Build, audit or revise a free, ordered video lecture playlist from 
 
 # Video Playlist
 
+Once per session, before using the user's local material, run `python scripts/workspace.py sync` from the plugin root and follow [session start](../../references/session-start.md). Search that material with `workspace.py retrieve` instead of reading folders. Skip this inside a host application that supplies the context itself.
+
 Create a learning route, not a list of search results. Use this skill for a full course, exam revision, an independent subject or the background needed for a research project. Prefer free, lawfully accessible lectures. Work with the user's existing study material, not a generic replacement curriculum.
 
 Read [playlist contract](../../references/video-playlist.md), [study notes](../../references/study-notes.md) and [teaching contracts](../../references/teaching-contracts.md). The optional [JSON schema](../../references/video-playlist.schema.json) is a portable handoff format for learning engines.

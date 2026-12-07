@@ -5,6 +5,8 @@ description: Teach back agent-produced research, code, derivations and results t
 
 # Defend
 
+Once per session, before using the user's local material, run `python scripts/workspace.py sync` from the plugin root and follow [session start](../../references/session-start.md). Search that material with `workspace.py retrieve` instead of reading folders. Skip this inside a host application that supplies the context itself.
+
 Open the real investigation, claim, diff, result and audit status. Pick a specific result the researcher wants to own. If artifacts are missing, identify the missing link; preserve what can be traced. Work in the investigation note following [study notes](../../references/study-notes.md). Keep evidence for claim validity separate from evidence of the learner's understanding.
 
 Trace one quantity backwards from a plot/table value to its output row, function or notebook cell, transformation, inputs, assumptions and revision. Reconstruct the forward path in ordinary language. Use a tiny worked example or local read-only inspection. Execution of a notebook, training or altered experiment requires appropriate authorization; passive code inspection alone establishes only what is written.

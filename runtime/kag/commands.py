@@ -25,6 +25,10 @@ def add_commands(subparsers):
     add.add_argument("--include", action="append", default=[])
     add.add_argument("--exclude", action="append", default=[])
     listing = actions.add_parser("list", help="List registered source folders")
+    relocate = actions.add_parser("relocate", help="Point a source at its folder's new place and keep the index")
+    relocate.add_argument("selector", metavar="id-or-path")
+    relocate.add_argument("path", type=Path)
+    relocate.add_argument("--force", action="store_true", help="Accept a folder with mostly different files")
     remove = actions.add_parser("remove", help="Remove a source and its indexed rows")
     remove.add_argument("selector", metavar="id-or-path")
     ingest = commands.add_parser("ingest", help="Refresh the index incrementally")
@@ -32,6 +36,8 @@ def add_commands(subparsers):
     ingest.add_argument("--dry-run", action="store_true")
     ingest.add_argument("--rehash", action="store_true",
                         help="Hash every file instead of trusting size, mtime and ctime")
+    ingest.add_argument("--confirm-removals", action="append", default=[], metavar="SOURCE_ID",
+                        help="Apply a held removal after the user confirmed the files are really gone")
     ask = commands.add_parser("ask", help="Find source passages with exact locators")
     ask.add_argument("query")
     ask.add_argument("--scope-id")
@@ -54,7 +60,7 @@ def add_commands(subparsers):
     ignore = actions.add_parser("ignore", help="Keep the text layer for matching PDFs")
     for parser in (require, ignore):
         parser.add_argument("pattern", metavar="PATH_OR_GLOB")
-    for parser in (add, listing, remove, ingest, ask, status, transcription, export, submit, verify, progress,
+    for parser in (add, listing, relocate, remove, ingest, ask, status, transcription, export, submit, verify, progress,
                    require, ignore):
         _database_option(parser)
 
@@ -66,11 +72,14 @@ def dispatch(args) -> dict:
         action = args.kag_source_command
         if action == "add":
             return store.add_source(path, args.path, args.scope, args.scope_id, args.include, args.exclude)
+        if action == "relocate":
+            return store.relocate_source(path, args.selector, args.path, args.force)
         if action == "remove":
             return store.remove_source(path, args.selector)
         return store.list_sources(path)
     if command == "ingest":
-        return store.ingest(path, args.source, args.dry_run, rehash=args.rehash)
+        return store.ingest(path, args.source, args.dry_run, rehash=args.rehash,
+                            confirm_removals=args.confirm_removals)
     if command == "ask":
         return store.ask(path, args.query, args.scope_id, args.limit)
     if command == "status":

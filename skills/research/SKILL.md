@@ -5,6 +5,8 @@ description: Investigate a scientific question through literature search, indepe
 
 # Research
 
+Once per session, before using the user's local material, run `python scripts/workspace.py sync` from the plugin root and follow [session start](../../references/session-start.md). Search that material with `workspace.py retrieve` instead of reading folders. Skip this inside a host application that supplies the context itself.
+
 Use the project repository for executable work and raw results. Use [study notes](../../references/study-notes.md) for one durable investigation linked from the project index. Maintain question, source locators, hypotheses, versioned plan, run provenance, claims, review status and the researcher's actual decisions there or by link to existing project records. Reopen the latest revision on resume. Use [specialist assignments](../../references/roles.md) and [method lenses](../../references/methods.md) as needed.
 
 1. Frame the researcher's question in their words. Identify target population/system, measured quantity and alternatives. When asked to elicit ideas, ask and mirror before generating hypotheses.
