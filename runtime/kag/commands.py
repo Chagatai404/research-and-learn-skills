@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from . import store, transcribe
+from . import permission, queue, store, transcribe, transcripts
 
 
 def _database_option(parser):
@@ -44,22 +44,50 @@ def add_commands(subparsers):
     transcription = commands.add_parser("transcribe", help="Export pages and cache host transcriptions")
     actions = transcription.add_subparsers(dest="kag_transcribe_command", required=True)
     export = actions.add_parser("next", help="Export the next batch of page images")
-    export.add_argument("--scope-id")
+    plan = actions.add_parser("plan", help="List pages in reading order")
+    page = actions.add_parser("page", help="Export one indexed page")
+    page.add_argument("selector")
+    page.add_argument("--out", type=Path)
+    for parser in (plan, page, export):
+        parser.add_argument("--scope-id")
+    for parser in (plan, export):
+        parser.add_argument("--topic")
+    plan.add_argument("--limit", type=int, default=10)
+    export.add_argument("--holder")
     export.add_argument("--limit", type=int, default=10)
     export.add_argument("--out", type=Path)
     submit = actions.add_parser("submit", help="Validate and index transcription JSON")
+    submit.add_argument("--holder")
     submit.add_argument("file", type=Path)
     submit.add_argument("--engine", required=True)
     submit.add_argument("--replace", action="store_true")
+    submit.add_argument("--checked", action="store_true")
+    submit.add_argument("--replace-verified", action="store_true")
     verify = actions.add_parser("verify", help="Mark the current transcript as verified")
     verify.add_argument("page_key", metavar="PAGE_KEY")
+    check = actions.add_parser("check", help="Mark the current transcript as machine, checked")
+    check.add_argument("page_key", metavar="PAGE_KEY")
+    check.add_argument("--engine", required=True)
+    check.add_argument("--revision", type=int, required=True)
     progress = actions.add_parser("status", help="Count pending and completed pages by scope")
+    rule = actions.add_parser("permission", help="Show or set permission to read scanned pages",
+                              usage="%(prog)s (SCOPE_ID | --kind KIND) [auto|ask|never]")
+    rule.add_argument("permission_target", nargs="?", metavar="SCOPE_ID_OR_MODE")
+    rule.add_argument("permission_mode", nargs="?", choices=permission.MODES)
+    rule.add_argument("--kind", choices=store.SCOPES)
+    _database_option(rule)
     require = actions.add_parser("require", help="Require transcription for matching PDFs")
     ignore = actions.add_parser("ignore", help="Keep the text layer for matching PDFs")
     for parser in (require, ignore):
         parser.add_argument("pattern", metavar="PATH_OR_GLOB")
-    for parser in (add, listing, relocate, remove, ingest, ask, status, transcription, export, submit, verify, progress,
-                   require, ignore):
+    transcript_store = commands.add_parser("transcripts", help="Export and import permanent page transcripts")
+    transcript_actions = transcript_store.add_subparsers(dest="kag_transcripts_command", required=True)
+    export_transcripts = transcript_actions.add_parser("export", help="Write current transcripts to JSON files")
+    export_transcripts.add_argument("--out", type=Path)
+    import_transcripts = transcript_actions.add_parser("import", help="Import transcript JSON files into the index")
+    import_transcripts.add_argument("--from", dest="source_dir", type=Path)
+    for parser in (add, listing, relocate, remove, ingest, ask, status, transcription, export, submit, verify, check,
+                   progress, require, ignore, plan, page, transcript_store, export_transcripts, import_transcripts):
         _database_option(parser)
 
 
@@ -83,13 +111,27 @@ def dispatch(args) -> dict:
         return store.status(path)
     if command == "transcribe":
         action = args.kag_transcribe_command
+        if action == "permission":
+            return permission.configure(path, args.permission_target, args.permission_mode, kind=args.kind)
+        if action == "plan":
+            return queue.plan(path, args.scope_id, args.topic, args.limit)
+        if action == "page":
+            return queue.page(path, args.selector, args.scope_id, args.out)
         if action == "next":
-            return transcribe.next_batch(path, args.scope_id, args.limit, args.out)
+            return transcribe.next_batch(path, args.scope_id, args.limit, args.out, args.topic, args.holder)
         if action == "submit":
-            return transcribe.submit(path, args.file, args.engine, args.replace)
+            return transcribe.submit(path, args.file, args.engine, args.replace, checked=args.checked,
+                                     replace_verified=args.replace_verified, holder=args.holder)
         if action == "verify":
             return transcribe.verify(path, args.page_key)
+        if action == "check":
+            return transcribe.check(path, args.page_key, args.engine, args.revision)
         if action in {"require", "ignore"}:
             return transcribe.override(path, args.pattern, action)
         return transcribe.status(path)
+    if command == "transcripts":
+        action = args.kag_transcripts_command
+        if action == "export":
+            return transcripts.export_transcripts(path, args.out)
+        return transcripts.import_transcripts(path, args.source_dir)
     raise ValueError(f"Unsupported KAG command: {command}")

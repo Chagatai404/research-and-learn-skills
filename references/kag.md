@@ -17,7 +17,9 @@ python scripts/workspace.py kag status
 python scripts/workspace.py kag sources remove notes/PHYS101
 ```
 
-A scope ID belongs to one kind: `sources add` refuses an ID already used by a
+Use letters, digits, underscores, or hyphens in a new scope ID. IDs already
+registered by an earlier release keep working. A scope ID belongs
+to one kind: `sources add` refuses an ID already used by a
 source of another kind (for example `PHYS101` as a project after a course).
 `ask --scope-id`, `retrieve --scope-id` and `kag-link --scope-id` fail with an
 error for a scope no source uses, instead of searching everything. With a
@@ -133,18 +135,37 @@ accent-insensitive LIKE scan with a stable result order.
 
 ## Transcribing scanned and handwritten pages
 
-Ingest a source, then export a batch for a host vision model such as Claude
-Code or Codex. KAG prepares the images and accepts the resulting JSON. The
-runtime makes no model calls.
+KAG exports page images for the host's vision model and indexes the returned
+text. The runtime makes no model calls. See [session start](session-start.md#reading-scanned-pages)
+for when the host reads a batch and when it checks a page.
+
+The user can set `auto`, `ask`, or `never` for a scope or a kind (`course`,
+`project`, or `knowledge`). An exact scope rule takes precedence over its kind's
+default. With neither rule set, the mode is `ask`. Omit the mode to see the
+effective rule and where it came from.
 
 ```sh
 python scripts/workspace.py kag transcribe status
-python scripts/workspace.py kag transcribe next --scope-id PHYS101 --limit 10
-python scripts/workspace.py kag transcribe submit transcripts.json --engine NAME
+python scripts/workspace.py kag transcribe permission SCOPE_ID [auto|ask|never]
+python scripts/workspace.py kag transcribe permission --kind KIND [auto|ask|never]
+python scripts/workspace.py kag transcribe plan [--scope-id ID] [--topic TEXT] [--limit N]
+python scripts/workspace.py kag transcribe next [--scope-id ID] [--topic TEXT] [--limit N] [--out DIR] [--holder NAME]
+python scripts/workspace.py kag transcribe page LOCATOR_OR_PAGE_KEY [--scope-id ID] [--out DIR]
+python scripts/workspace.py kag transcribe submit FILE --engine NAME [--replace] [--checked] [--replace-verified] [--holder NAME]
+python scripts/workspace.py kag transcribe check PAGE_KEY --engine NAME --revision ID
 python scripts/workspace.py kag transcribe verify PAGE_KEY
 python scripts/workspace.py kag transcribe require "lectures/handwritten-*.pdf"
 python scripts/workspace.py kag transcribe ignore "lectures/printed-scan.pdf"
 ```
+
+`plan` lists pending pages in reading order without exporting or claiming
+them. `next` uses the same order and reserves exported pages for 30 minutes.
+Copy the `lease` field from each batch entry into its submission to release the reservation.
+Each call receives a fresh lease, including calls that reuse the same `--holder NAME`.
+After a lease expires and another call reserves the page, a submission with the old lease
+cannot replace different text. The current holder's submission replaces unverified text written
+under an expired lease without `--replace`, but not text that was checked or verified since.
+The response includes the holder and expiry.
 
 By default, batches go to new folders under `~/.research-and-learn/transcribe`.
 Use `next --out DIR` to choose a directory outside registered sources and
@@ -154,14 +175,30 @@ mark illegible passages, and describe each diagram in one line. Each
 `batch.json` entry contains a page key, an image filename relative to the
 batch directory, a source locator, and a scope ID.
 
+`page` exports one image, including pages outside the queue and pages with
+transcripts. Use a `relpath#page=N` locator from `retrieve` or the page key.
+`page.json` includes the page key, locator, current transcript text, and its
+label, which is null if there is no transcript.
+
 The submission is a JSON array. Each entry has `page_key` (copied from
 `batch.json`), `text`, `confidence` (`high`, `medium`, or `low`), and a boolean `blank`.
 Provide empty text for a blank page. A batch can contain up to 100 pages, and
 each transcript can contain up to 64 KiB of UTF-8 text. An identical submission
-is a no-op. Submit revised text with `--replace` to retain the prior revision
-in the cache and index the replacement. Search labels transcribed passages
-`machine, unverified` until you verify them. Verification applies to the
-current text. Search also returns the reported confidence.
+is a no-op. Use `--replace` for unverified text and `--replace-verified` for
+user-verified text. Each flag is sufficient on its own for that label. The
+prior revision is kept.
+Use `--checked` only after comparing each submitted entry with the page image.
+Use `check` if the current text is right. It changes the label without editing
+the text and leaves a verified transcript as it is.
+
+Search uses these labels, in order of precedence:
+
+- `verified` means the user checked the current transcript.
+- `machine, checked` means an agent compared it with the page image.
+- `machine, unverified` means the agent's transcript is awaiting comparison.
+- `text-layer` means the text came from the PDF text layer.
+
+Search also returns the reported confidence.
 
 PDF export requires `pdftoppm` and caps the longest edge at 1,600 pixels.
 Copies of a PDF share page keys, while changed PDF bytes give the document
@@ -171,9 +208,43 @@ composite ink over its PDF backdrop, which must be inside the notebook's
 registered source. Ink-free pages stay out of the queue. `Pages/` sidecars
 supply FineNotes ink and metadata.
 
-The local database retains transcript revisions, including revisions from
-earlier page content. Exported batches are separate local files and can be
-deleted after submission.
+Transcripts are saved in `transcripts/` next to the index file, normally
+`~/.research-and-learn/transcripts/`. If you rebuild the index, ingestion
+automatically restores matching transcripts from that folder. PDF `require` and `ignore` rules and reading permissions are saved alongside
+them in `rules.json` and restored automatically before anything else on rebuild
+or import. Exported page images can be deleted after submission.
+
+```sh
+python scripts/workspace.py kag transcripts export [--out DIR]
+python scripts/workspace.py kag transcripts import [--from DIR]
+```
+
+Both commands use the `transcripts/` folder next to the index by default.
+
+One rule decides between two copies of a page, everywhere: verified beats
+checked, checked beats unverified, and then the newer one wins. Identical text
+keeps every flag either copy has. A copy this index already replaced, for
+example after `--replace-verified`, never comes back. Export never overwrites a
+stronger file: in the default folder it is imported instead; in an `--out`
+folder it is kept and counted as `kept`. A file that cannot be read is renamed
+`*.unreadable-*` before the page is written again. Import also writes what it
+brought in to the default folder.
+
+Nothing has to be run by hand. The first write after an upgrade from 1.4.2 saves
+every existing transcript and `rules.json` once. A failed save is retried by the
+next submit or check of that page; automatic retries by later writes wait 10
+minutes after a failure. New files in the default folder, and files changed in
+place there (for example a file copied in from a backup), are merged on the next
+write: each write compares the size and time of the files it knows, without
+reading them. A changed `rules.json` is merged the same way: missing rules and
+permissions are added, none is removed, a rule the index already has keeps its
+mode here, and the merged rules are written back. A `rules.json` that cannot be
+read is renamed `rules.json.unreadable-*` before the index's rules are written. A verified file
+that the index replaced with `--replace-verified` is renamed `*.replaced-*`, not
+overwritten. Files from a newer version, `rules.json` included, are kept as they
+are; their pages stay unsaved and `sync` lists them. Files that could not be restored are listed by `sync` as `transcripts_incomplete`
+until they are fixed or moved out of the folder (never delete them); `kag transcripts import`
+tries every file again. Files from a newer version are kept as they are.
 
 ### OCR layers and manual overrides
 

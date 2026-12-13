@@ -17,7 +17,7 @@ import unicodedata
 from contextlib import closing
 from pathlib import Path
 
-from . import knowledge, paths, store
+from . import knowledge, paths, permission, store, transcripts
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS sync_accepted (
@@ -405,17 +405,10 @@ def _inspect_index(db, result, plan, failed):
     if unreadable:
         items.append(_item("unreadable_files", "index", unreadable, "These files could not be read.",
                            f"Check `{CLI} kag status` for missing tools. The file may also be damaged."))
-    waiting, labels = {}, []
-    for row in db.execute("SELECT s.scope_id, d.relpath, s.root, count(*) AS pages FROM page p "
-                          "JOIN document d ON d.id = p.document JOIN source s ON s.id = d.source "
-                          f"WHERE p.needs_transcription = 1 AND {store.active(db)} GROUP BY d.id"):
-        waiting[row["scope_id"]] = waiting.get(row["scope_id"], 0) + row["pages"]
-        labels.append(f"{row['scope_id']}: {Path(row['root']) / row['relpath']}")
-    if waiting:
-        pages = ", ".join(f"{scope} {total}" for scope, total in sorted(waiting.items()))
-        items.append(_item("pages_to_transcribe", "index", labels,
-                           f"Scanned or handwritten pages are not searchable yet ({pages}).",
-                           f"Offer `{CLI} kag transcribe next --scope-id SCOPE_ID`. It uses the model, so ask first."))
+    pending = permission.pending_report(db, CLI)
+    if pending:
+        items.append(_item("pages_to_transcribe", "index", *pending))
+    items += [_item(*parts) for parts in transcripts.sync_items(db, CLI)]  # a partial transcript restore
     return items
 
 
@@ -559,6 +552,7 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
             if store._table_sql(db, "sync_link") else set()
         linked_before = links
         items = _inspect_index(db, result, plan, failed) + _inspect_scopes(sources, vault)
+        reading = permission.automatic(db)
         unreadable = set(result["unreadable_folders"])
         if profile_error:
             items.append(_item("profile_unreadable", str(profile_db), [str(profile_db)],
@@ -660,6 +654,9 @@ def sync(kag_db, profile_db=None, *, vault=None, dry_run=False, accept=(), every
             report["more_attention"] = len(attention) - len(shown)
     if waiting:
         report["still_open"] = waiting
+    if reading:
+        # Unread pages agents read without asking when a session about that scope starts (session-start.md).
+        report["read_automatically"] = reading
     if accepted_now:
         report["accepted"] = accepted_now
     if remaining:
