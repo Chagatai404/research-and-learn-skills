@@ -216,6 +216,21 @@ class QueueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--replace"):
             transcribe.submit(self.path, batch, "codex")
 
+    def test_live_lease_keeps_stale_text_checked_meanwhile(self):
+        # Review R2-2: stale text that was checked after it was written is not replaced without --replace.
+        key, _ = self.add("a.pdf"), self.add("b.pdf")
+        stale = transcribe.next_batch(self.path, holder="claude")
+        with patch.object(queue, "_now", return_value=self.now + queue.LEASE + timedelta(minutes=1)):
+            live = transcribe.next_batch(self.path, holder="codex")
+            self.submit(key, "claude text", lease=stale["lease"])
+            transcribe.check(self.path, key, "reviewer", queue.page(self.path, key)["revision"])
+            self.assertEqual(queue.page(self.path, key)["label"], "machine, checked")
+            with self.assertRaisesRegex(ValueError, "--replace"):
+                self.submit(key, "codex text", lease=live["lease"])
+            page = queue.page(self.path, key)
+            self.assertEqual((page["text"], page["label"]), ("claude text", "machine, checked"))
+            self.assertEqual(self.submit(key, "codex text", lease=live["lease"], replace=True)["submitted"], 1)
+
     def test_half_read_scan_after_142_refresh(self):
         # Review N9: a 1.4.2 host on the same index refreshes status by unread pages.
         self.add("scan.pdf")

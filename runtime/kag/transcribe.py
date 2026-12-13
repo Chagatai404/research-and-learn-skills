@@ -484,9 +484,10 @@ def submit(path, file, engine, replace=False, checked=False, replace_verified=Fa
             # text, but it must not overwrite a different transcript.
             if previous and not same_text and live and not owned and lease is not None:
                 raise ValueError("Stale lease cannot replace a different transcript")
-            # The live holder read the page under its own reservation. Text that an
-            # expired lease wrote in the meantime does not make it fail its batch.
-            stale_first = bool(owned and previous and not previous["verified"]
+            # The live holder read the page under its own reservation. Unverified text that
+            # an expired lease wrote in the meantime does not make it fail its batch; text
+            # checked or verified since then is kept like any other transcript.
+            stale_first = bool(owned and previous and not previous["verified"] and not previous["checked"]
                                and previous["id"] == claim["stale_transcript"])
             if previous and not same_text and not stale_first:
                 if previous["verified"]:

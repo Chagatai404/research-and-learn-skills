@@ -669,14 +669,19 @@ def _save_rules(index_path) -> bool:
 
 
 def _rules_failed(index_path, exc):
-    """Record a failed rules.json save for sync; automatic retries wait. A newer version's file is
-    remembered as read, so it is not merged again until it changes."""
+    """Record a failed rules.json save for sync; automatic retries wait.
+
+    The file's size and time are recorded with the error, so write opens during the pause do not
+    see it as changed (pending) and rerun the catch-up each time. The error makes the next save
+    read the file again before writing, so nothing in it is skipped. A newer version's file is not
+    merged again until it changes.
+    """
     _set_state(index_path, rules_error=_message(exc), rules_retry_after=(_now() + RETRY).isoformat())
-    if isinstance(exc, FutureFormat):
-        try:
-            info = within(default_dir(index_path), RULES_FILE).stat()
-        except OSError:
-            return
+    try:
+        info = within(default_dir(index_path), RULES_FILE).stat()
+    except (OSError, ValueError):
+        return
+    if stat.S_ISREG(info.st_mode):
         with store.connect(index_path, write=True, auto_import=False) as db:
             db.execute("INSERT OR REPLACE INTO transcript_file VALUES (?, ?, ?, ?)",
                        (RULES_FILE, info.st_size, info.st_mtime_ns, _message(exc)))

@@ -163,7 +163,9 @@ them. `next` uses the same order and reserves exported pages for 30 minutes.
 Copy the `lease` field from each batch entry into its submission to release the reservation.
 Each call receives a fresh lease, including calls that reuse the same `--holder NAME`.
 After a lease expires and another call reserves the page, a submission with the old lease
-cannot replace different text. The response includes the holder and expiry.
+cannot replace different text. The current holder's submission replaces unverified text written
+under an expired lease without `--replace`, but not text that was checked or verified since.
+The response includes the holder and expiry.
 
 By default, batches go to new folders under `~/.research-and-learn/transcribe`.
 Use `next --out DIR` to choose a directory outside registered sources and

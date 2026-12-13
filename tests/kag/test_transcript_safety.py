@@ -684,6 +684,37 @@ class RulesFileTests(SafetyBase):
         self.assertEqual([path.read_text(encoding="utf-8") for path in self.folder.glob("rules.json.unreadable-*")],
                          ["{broken"])
 
+    def test_an_unwritable_rules_file_pauses_the_catch_up_then_retries(self):
+        # R2-1: a rules.json that cannot be written must not rerun the catch-up on every write.
+        self.seed([key(1)])
+        transcribe.override(self.db, "a.pdf", "require")
+        with patch.object(transcripts, "_now", side_effect=later):
+            self.write_open()  # the folder state is remembered
+        (self.folder / "rules.json").write_text(json.dumps(
+            {"format": 1, "rules": [{"pattern": "b.pdf", "mode": "ignore"}]}), encoding="utf-8")
+        calls = []
+        real = transcripts.catch_up
+
+        def counting(path):
+            calls.append(path)
+            return real(path)
+
+        with patch.object(transcripts, "_now", side_effect=later), \
+                patch.object(transcripts, "_write_if_changed", side_effect=PermissionError("Access is denied")), \
+                patch.object(transcripts, "catch_up", side_effect=counting):
+            for _ in range(5):
+                self.write_open()
+        self.assertEqual(len(calls), 1)  # the first write merges and fails; the rest wait
+        with store.connect(self.db) as db:
+            self.assertIn("Access is denied", transcripts._state(db)["rules_error"])
+            self.assertEqual(transcripts.sync_items(db, "cli")[0][2], ["rules.json"])
+        with patch.object(transcripts, "_now", side_effect=lambda: later() + transcripts.RETRY * 2):
+            self.write_open()  # after the pause it tries again
+        self.assertEqual([rule["pattern"] for rule in self.rules()["rules"]], ["a.pdf", "b.pdf"])
+        with store.connect(self.db) as db:
+            self.assertNotIn("rules_error", transcripts._state(db))
+            self.assertEqual(transcripts.sync_items(db, "cli"), [])
+
     def test_two_indexes_with_different_modes_on_one_folder_do_not_pile_up_copies(self):
         self.seed([key(1)])
         other = self.base / "other" / "kag.sqlite3"
