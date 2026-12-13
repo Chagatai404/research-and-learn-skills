@@ -1,6 +1,6 @@
 {
   "name": "research-and-learn",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "Adaptive tutoring, reproducible research and teach-back with a shared local learner profile.",
   "skills": "./skills/"
 }

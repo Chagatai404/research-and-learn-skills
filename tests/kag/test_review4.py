@@ -115,7 +115,8 @@ class ProvenanceTests(Base):
             document = db.execute("SELECT id FROM document").fetchone()[0]
             cursor = db.execute("INSERT INTO chunk(text, document, page, locator) VALUES (?,?,1,?)",
                                 ("bessel expansion", document, "a.md#page=1"))
-            db.execute("INSERT INTO transcript VALUES (1, 'k', 'e', '1', 'bessel expansion', 'low', 0, 0, 'now')")
+            db.execute("""INSERT INTO transcript(id, page_key, engine, prompt_version, text, confidence, blank,
+                          verified, submitted) VALUES (1, 'k', 'e', '1', 'bessel expansion', 'low', 0, 0, 'now')""")
             db.execute("INSERT INTO transcript_chunk VALUES (?,?,?,?)", (cursor.lastrowid, document, 1, 1))
             db.commit()
         asked = store.ask(self.kag, "bessel")["passages"][0]

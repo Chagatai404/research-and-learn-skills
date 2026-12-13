@@ -1,16 +1,18 @@
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from runtime.documents import finenotes
-from runtime.kag import store, transcribe
+from runtime.kag import queue, store, transcribe
 
 
 def _make_scan(path, color="1 0 0"):
@@ -87,8 +89,8 @@ class TranscriptionTests(unittest.TestCase):
         self.assertEqual(len(batch), 1)
         self.assertEqual(directory.parent, self.transcription_dir)
         page, = batch
-        self.assertEqual(page["locator"], "lesson.pdf#page=1")
-        row = self.row(page, r"Gaussian derivation $x^2$")
+        self.assertEqual(page["locator"], "duplicate.pdf#page=1")
+        row = dict(self.row(page, r"Gaussian derivation $x^2$"), lease=page["lease"])
         unknown = {**row, "page_key": "0" * 64}
         with self.assertRaisesRegex(ValueError, "Unknown"):
             self.submit([row, unknown])
@@ -109,9 +111,11 @@ class TranscriptionTests(unittest.TestCase):
         hit, = store.ask(self.db, "Gaussian", scope_id="first")["passages"]
         self.assertEqual(hit["transcription"], "verified")
         replacement = self.row(page, "Bayesian derivation", confidence="low")
-        with self.assertRaisesRegex(ValueError, "--replace"):
+        with self.assertRaisesRegex(ValueError, "verified"):
             self.submit([replacement])
-        self.submit([replacement], replace=True)
+        with self.assertRaisesRegex(ValueError, "verified"):
+            self.submit([replacement], replace=True)
+        self.submit([replacement], replace=True, replace_verified=True)
         hit, = store.ask(self.db, "Bayesian", scope_id="first")["passages"]
         self.assertEqual((hit["transcription"], hit["confidence"]), ("machine, unverified", "low"))
         self.assertEqual(store.ask(self.db, "Gaussian")["passages"], [])
@@ -153,6 +157,7 @@ class TranscriptionTests(unittest.TestCase):
         backdrop = {"kind": "pdf", "path": "red.pdf", "page": 0}
         stub = [{"id": f"p{number}", "geometry": geometry, "backdrop": backdrop} for number in (1, 2, 3)]
         _write_payload(note, "goodobsidian", {"pages": stub}, "v2+device-pages=fixture")
+        os.utime(note, (time.time() - 3600,) * 2)
         file_hashes = {}
 
         def write_ink(number, revision):
@@ -170,16 +175,29 @@ class TranscriptionTests(unittest.TestCase):
         write_ink(2, 1)
         store.add_source(self.db, self.root, "knowledge", "ink", exclude=["red.pdf"])
         self.assertEqual(store.ingest(self.db)["new"], 1)
+        def wait_for_quiet():
+            self.assertEqual(queue.plan(self.db, "ink")["pages"], [])
+            self.assertGreater(queue.plan(self.db, "ink")["remaining"], 0)
+            for sidecar in sidecars.iterdir():
+                os.utime(sidecar, (time.time() - 3600,) * 2)
+            store.ingest(self.db)
+
+        wait_for_quiet()
         directory, pages = self.export(scope_id="ink")
         self.assertEqual([page["locator"] for page in pages],
                          ["Notebook/journal.notebook.md#page=1", "Notebook/journal.notebook.md#page=2"])
         with Image.open(directory / pages[0]["image"]) as page_image:
             self.assertEqual(page_image.getpixel((30, 30)), (255, 0, 0))
             self.assertEqual(page_image.getpixel((512, 358)), (0, 255, 0))
+        single = queue.page(self.db, "Notebook/journal.notebook.md#page=3")
+        self.assertFalse(single["submittable"])
+        with Image.open(Path(single["directory"]) / single["image"]) as backdrop_image:
+            self.assertEqual(backdrop_image.getpixel((30, 30)), (255, 0, 0))
         self.submit([self.row(pages[0], "First page theorem"), self.row(pages[1], "Stable second page")])
         self.assertEqual(store.ingest(self.db)["unchanged"], 1)
         write_ink(1, 2)
         self.assertEqual(store.ingest(self.db)["changed"], 1)
+        wait_for_quiet()
         _, changed = self.export(scope_id="ink")
         self.assertEqual([page["locator"] for page in changed], ["Notebook/journal.notebook.md#page=1"])
         self.assertNotEqual(changed[0]["page_key"], pages[0]["page_key"])
@@ -214,10 +232,12 @@ class TranscriptionTests(unittest.TestCase):
         self.assertEqual(transcribe.status(self.db)["pending"], 1)
         custom = self.base / "custom"
         custom.mkdir()
-        directory, batch = self.export(out=custom)
+        directory, batch = self.export(out=custom, holder="fixture")
         self.assertEqual(directory, custom)
+        with store.connect(self.db, write=True) as db:
+            db.execute("UPDATE transcribe_claim SET expires='2000-01-01T00:00:00+00:00'")
         with self.assertRaisesRegex(FileExistsError, "already exists"):
-            transcribe.next_batch(self.db, out=custom)
+            transcribe.next_batch(self.db, out=custom, holder="fixture")
         self.submit([self.row(batch[0], "Existing scan")])
         self.assertEqual(store.ask(self.db, "existing")["passages"][0]["locator"], "existing.pdf#page=1")
 

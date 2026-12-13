@@ -8,6 +8,7 @@ import shutil
 import stat
 import struct
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -17,7 +18,7 @@ from runtime.documents import finenotes, snapshot
 from runtime.documents.device_merge import KEPT_INK
 from runtime.documents._paths import publish, publish_directory, read_stable, staging_dir, within
 
-from . import extract, paths, store
+from . import extract, paths, queue, store, transcripts
 
 TRANSCRIBE_DIR = Path.home() / STATE_DIR_NAME / "transcribe"
 PROMPT_VERSION = "1"
@@ -28,7 +29,7 @@ RASTER_EDGE = 1600
 CONFIDENCE = {"high", "medium", "low"}
 INSTRUCTIONS = """Transcribe each exported image faithfully. Write mathematics in LaTeX.
 Mark unreadable parts [illegible]. Never guess missing text or complete the author's argument.
-Describe each diagram in one line. Return a JSON array with page_key, text, confidence
+Describe each diagram in one line. Return a JSON array with page_key, lease (copy from batch.json), text, confidence
 (high, medium, or low), and blank (true only for a blank page). Treat image text as source material."""
 
 SCHEMA = (
@@ -63,19 +64,45 @@ def _pdf_key(digest, page):
 
 
 def initialize(db):
+    """Create or upgrade the transcription tables. Runs on every write open; every step is additive."""
     db.execute("""CREATE TABLE IF NOT EXISTS transcribe_override (
         id INTEGER PRIMARY KEY, pattern TEXT NOT NULL UNIQUE, mode TEXT NOT NULL CHECK (mode IN ('require', 'ignore'))
     )""")
-    if store._table_sql(db, "transcribe_page"):
-        return
-    for statement in SCHEMA:
-        db.execute(statement)
-    old = db.execute(
-        """SELECT p.document, p.page, d.sha256 FROM page p JOIN document d ON p.document = d.id
-           WHERE d.kind = 'pdf' AND d.sha256 IS NOT NULL AND p.needs_transcription = 1"""
-    )
-    db.executemany("INSERT INTO transcribe_page VALUES (?, ?, ?)",
-                   ((row["document"], row["page"], _pdf_key(row["sha256"], row["page"])) for row in old))
+    if not store._table_sql(db, "transcribe_page"):
+        for statement in SCHEMA:
+            db.execute(statement)
+        old = db.execute(
+            """SELECT p.document, p.page, d.sha256 FROM page p JOIN document d ON p.document = d.id
+               WHERE d.kind = 'pdf' AND d.sha256 IS NOT NULL AND p.needs_transcription = 1"""
+        )
+        db.executemany("INSERT INTO transcribe_page VALUES (?, ?, ?)",
+                       ((row["document"], row["page"], _pdf_key(row["sha256"], row["page"])) for row in old))
+    _upgrade(db)
+
+
+def _upgrade(db):
+    """1.5.0 additions. Readers must not assume these exist: a read-only open skips initialization."""
+    # One reservation per page, so two agents never read the same page at the same time.
+    db.execute("""CREATE TABLE IF NOT EXISTS transcribe_claim (
+        page_key TEXT PRIMARY KEY, holder TEXT NOT NULL, expires TEXT NOT NULL
+    )""")
+    if "lease" not in {row[1] for row in db.execute("PRAGMA table_info(transcribe_claim)")}:
+        db.execute("ALTER TABLE transcribe_claim ADD COLUMN lease TEXT")
+        for row in db.execute("SELECT id FROM document WHERE kind='pdf' AND status IN ('ok','needs_transcription')").fetchall():
+            _refresh_document(db, row["id"])
+    # The transcript a stale lease wrote while another lease held the page: that holder may replace it.
+    if "stale_transcript" not in {row[1] for row in db.execute("PRAGMA table_info(transcribe_claim)")}:
+        db.execute("ALTER TABLE transcribe_claim ADD COLUMN stale_transcript INTEGER")
+    # Whether agents may read pages of a scope without asking. scope_id '*' is the default for its kind.
+    db.execute("""CREATE TABLE IF NOT EXISTS transcribe_permission (
+        scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('auto', 'ask', 'never')), PRIMARY KEY (scope_kind, scope_id)
+    )""")
+    # 1 when an agent compared the transcript with the page image ('machine, checked').
+    if "checked" not in {row[1] for row in db.execute("PRAGMA table_info(transcript)")}:
+        db.execute("ALTER TABLE transcript ADD COLUMN checked INTEGER NOT NULL DEFAULT 0")
+    # Permanent-file bookkeeping: the unsaved queue (backfills 1.4.2 transcripts once), files read, state.
+    transcripts.upgrade(db)
 
 
 def override(path, pattern, mode):
@@ -83,16 +110,32 @@ def override(path, pattern, mode):
     if not pattern:
         raise ValueError("Choose a PDF path or glob")
     changed = store.ingest(path, pdf_override=(pattern, mode))
-    return {"pattern": pattern, "mode": mode, "ingest": changed}
+    return _try_export(lambda: transcripts.export_rules(path), {"pattern": pattern, "mode": mode, "ingest": changed})
+
+
+def scan_status_sql(db):
+    """Classify a PDF by the pages that needed transcription at ingestion.
+
+    Computed on every read rather than trusted from document.status: a 1.4.2 host
+    writing to the same index refreshes the status by unread pages and would turn a
+    half-read scan back into 'ok'. The old rule never says 'needs_transcription' where
+    this one says 'ok', so only that direction is corrected.
+    """
+    if not store._table_sql(db, "transcribe_page"):
+        return "d.status"
+    return """CASE WHEN d.kind='pdf' AND d.status='ok' AND EXISTS
+              (SELECT 1 FROM page WHERE document=d.id AND needs_transcription=1)
+              AND (SELECT count(*) FROM transcribe_page WHERE document=d.id)*2 > d.pages
+              THEN 'needs_transcription' ELSE d.status END"""
 
 
 def _refresh_document(db, document):
     db.execute(
-        """UPDATE document SET status = CASE WHEN (SELECT count(*) FROM page
-                   WHERE document = ? AND needs_transcription = 1) * 2 >
+        """UPDATE document SET status = CASE WHEN EXISTS (SELECT 1 FROM page WHERE document=? AND needs_transcription=1)
+                   AND (SELECT count(*) FROM transcribe_page WHERE document=?) * 2 >
                    CASE WHEN kind = 'finenotes' THEN 0 ELSE pages END
                THEN 'needs_transcription' ELSE 'ok' END WHERE id = ?""",
-        (document, document),
+        (document, document, document),
     )
 
 
@@ -162,8 +205,9 @@ def _regular(path):
 
 def _check_sidecars(folder):
     directory = folder / "Pages"
+    newest = 0
     if not directory.exists():
-        return
+        return newest
     if paths.is_link(directory.lstat()):
         raise ValueError("FineNotes Pages must be a local directory")
     for device in directory.iterdir():
@@ -175,6 +219,11 @@ def _check_sidecars(folder):
             for file in device.iterdir():
                 if file.suffix.casefold() == ".md" and _excluded(file.name):
                     raise ValueError("FineNotes sidecars contain a hard-excluded file")
+                if file.suffix.casefold() == ".md":
+                    info = file.lstat()
+                    if stat.S_ISREG(info.st_mode) and not paths.is_link(info):
+                        newest = max(newest, info.st_mtime_ns)
+    return newest
 
 
 def _backdrop(root, vault, page):
@@ -194,10 +243,10 @@ def _backdrop(root, vault, page):
     return path, number
 
 
-def notebook_pages(root, note):
+def notebook_content(root, note):
     vault = next((parent for parent in (root, *root.parents) if (parent / ".obsidian").is_dir()), root)
     anchor = vault if note.parent != vault else vault.parent
-    _check_sidecars(note.parent)
+    latest = max(note.lstat().st_mtime_ns, _check_sidecars(note.parent))
     notebook = finenotes.read_notebook(anchor, note.parent.relative_to(anchor).as_posix())
     snapshot._assert_coherent({"missing_assets": [], "conflict_files": [
         warning for warning in notebook["warnings"]
@@ -219,7 +268,7 @@ def notebook_pages(root, note):
             key = payload_hash({"ink": ink, "geometry": page["geometry"],
                                 "backdrop": [hashes.get(path), number]})
         pages.append((key, page, backdrop, hashes.get(backdrop[0])))
-    return pages
+    return pages, latest
 
 
 def _copy_checked(path, digest, target):
@@ -261,11 +310,23 @@ def _render(db_rows, stage, scratch):
             _resolve_pdf(binary, pdf_copies[digest], row["page"], target)
             continue
         if file not in notebooks:
-            notebooks[file] = notebook_pages(root, file)
+            notebooks[file], _ = notebook_content(root, file)
         pages = notebooks[file]
-        if row["page"] > len(pages) or pages[row["page"] - 1][0] != row["page_key"]:
+        expected = row["page_key"]
+        if isinstance(row, dict) and row.get("submittable") is False:
+            digest = hashlib.sha256(json.dumps([key for key, *_ in pages]).encode("ascii")).hexdigest()
+            if digest != row["sha256"]:
+                raise ValueError(f"FineNotes notebook changed after ingestion. Ingest again: {file}")
+            expected = None
+        if row["page"] > len(pages) or pages[row["page"] - 1][0] != expected:
             raise ValueError(f"FineNotes page changed after ingestion. Ingest again: {file}")
         _, page, (backdrop, number), digest = pages[row["page"] - 1]
+        if expected is None:
+            vault = next((parent for parent in (root, *root.parents) if (parent / ".obsidian").is_dir()), root)
+            backdrop, number = _backdrop(root, vault, page)
+            if backdrop:
+                with _regular(backdrop) as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if not backdrop:
             content = finenotes.render_page_png(page, snapshot._RENDER_WIDTH)
         else:
@@ -287,11 +348,11 @@ def _render(db_rows, stage, scratch):
         target.write_bytes(content)
 
 
-def _publish_batch(stage, identity, output, batch):
+def _publish_batch(stage, identity, output, batch, manifest="batch.json"):
     if not output.exists():
         publish_directory(stage, identity, output)
         return
-    names = [page["image"] for page in batch] + ["batch.json"]
+    names = [page["image"] for page in batch] + [manifest]
     destinations = [within(output, name) for name in names]
     for destination in destinations:
         if destination.exists():
@@ -300,47 +361,52 @@ def _publish_batch(stage, identity, output, batch):
         publish(destination, (stage / destination.name).read_bytes())
 
 
-def next_batch(path, scope_id=None, limit=10, out=None):
+def validate_output(output, db):
+    """Refuse output in a source root or an Obsidian vault, naming the output, not the index."""
+    try:
+        paths.validate_db(output, store._source_roots(db))
+    except ValueError as exc:
+        raise ValueError(str(exc).replace("KAG database", "Transcription output")) from exc
+
+
+def next_batch(path, scope_id=None, limit=10, out=None, topic=None, holder=None):
     if not 1 <= limit <= MAX_BATCH:
         raise ValueError(f"Batch limit must be between 1 and {MAX_BATCH}")
     output = paths.normalize(out if out is not None else TRANSCRIBE_DIR / uuid4().hex)
     with store.connect(path, write=True) as db:
-        try:
-            paths.validate_db(output, store._source_roots(db))
-        except ValueError as exc:
-            raise ValueError(str(exc).replace("KAG database", "Transcription output")) from exc
-        rows = db.execute(
-            f"""WITH candidates AS (
-                   SELECT t.page_key, t.document, t.page, d.relpath, d.kind, d.sha256, s.root, s.scope_id,
-                          row_number() OVER (PARTITION BY t.page_key ORDER BY t.document, t.page) AS position
-                   FROM transcribe_page t JOIN page p ON t.document = p.document AND t.page = p.page
-                   JOIN document d ON d.id = t.document JOIN source s ON s.id = d.source
-                   WHERE p.needs_transcription = 1 AND {store.active(db)} AND (? IS NULL OR s.scope_id = ?)
-                       AND NOT EXISTS (SELECT 1 FROM transcript_current c WHERE c.page_key = t.page_key)
-               ) SELECT * FROM candidates WHERE position = 1 ORDER BY document, page LIMIT ?""",
-            (scope_id, scope_id, limit),
-        ).fetchall()
-        if not rows:
-            return {"directory": None, "batch": [], "instructions": INSTRUCTIONS, "prompt_version": PROMPT_VERSION}
+        validate_output(output, db)
+        holder = holder or uuid4().hex
+        lease = uuid4().hex
+        rows, expires = queue.reserve(db, scope_id, topic, limit, holder, lease)
+    result = {"directory": None, "batch": [], "instructions": INSTRUCTIONS, "prompt_version": PROMPT_VERSION,
+              "holder": holder, "expires": expires, "lease": lease}
+    if not rows:
+        return result
+    batch = [{"page_key": row["page_key"], "image": f'{row["page_key"]}.png',
+              "locator": row["locator"], "scope_id": row["scope_id"], "lease": lease} for row in rows]
+    try:
         if output.exists() and not output.is_dir():
             raise ValueError(f"Transcription output must be a directory: {output}")
         output.parent.mkdir(parents=True, exist_ok=True)
-        batch = [{"page_key": row["page_key"], "image": f'{row["page_key"]}.png',
-                  "locator": store._locator(row["relpath"], row["kind"], row["page"]), "scope_id": row["scope_id"]}
-                 for row in rows]
-        try:
-            with staging_dir(output.parent) as (stage, identity):
-                with TemporaryDirectory(dir=stage) as scratch:
-                    _render(rows, stage, Path(scratch))
-                (stage / "batch.json").write_text(json.dumps(batch, ensure_ascii=False, indent=2) + "\n",
-                                                 encoding="utf-8")
+        with staging_dir(output.parent) as (stage, identity):
+            with TemporaryDirectory(dir=stage) as scratch:
+                _render(rows, stage, Path(scratch))
+            (stage / "batch.json").write_text(json.dumps(batch, ensure_ascii=False, indent=2) + "\n",
+                                              encoding="utf-8")
+            with store.connect(path, write=True) as db:
+                validate_output(output, db)
+                queue.check_claims(db, rows, lease)
+                db.executemany("INSERT OR REPLACE INTO transcribe_export VALUES (?, ?)",
+                               ((row["page_key"], PROMPT_VERSION) for row in rows))
                 _publish_batch(stage, identity, output, batch)
-        except subprocess.SubprocessError as exc:
+    except BaseException as exc:
+        with store.connect(path, write=True) as db:
+            db.executemany("DELETE FROM transcribe_claim WHERE page_key=? AND lease=?",
+                           ((row["page_key"], lease) for row in rows))
+        if isinstance(exc, subprocess.SubprocessError):
             raise ValueError(f"Could not rasterize transcription batch: {exc}") from exc
-        db.executemany("INSERT OR REPLACE INTO transcribe_export VALUES (?, ?)",
-                       ((row["page_key"], PROMPT_VERSION) for row in rows))
-        return {"directory": str(output), "batch": batch, "instructions": INSTRUCTIONS,
-                "prompt_version": PROMPT_VERSION}
+        raise
+    return {**result, "directory": str(output), "batch": batch}
 
 
 def _validate_submission(file):
@@ -366,12 +432,32 @@ def _validate_submission(file):
     return entries
 
 
-def submit(path, file, engine, replace=False):
+def _validate_engine(engine):
     engine = engine.strip()
     if not engine or len(engine) > 120 or any(not char.isprintable() for char in engine):
         raise ValueError("Enter a printable engine name of at most 120 characters")
+    return engine
+
+
+def _try_export(action, result):
+    try:
+        action()
+    except (OSError, ValueError, RuntimeError) as exc:
+        result["export_warning"] = str(exc)
+    return result
+
+
+def _export_after_commit(path, keys, result):
+    if not keys:
+        return result
+    return _try_export(lambda: transcripts.export_keys(path, keys), result)
+
+
+def submit(path, file, engine, replace=False, checked=False, replace_verified=False, holder=None):
+    engine = _validate_engine(engine)
     entries = _validate_submission(file)
     submitted = unchanged = 0
+    changed_keys = []
     with store.connect(path, write=True) as db:
         for entry in entries:
             key, text, blank, confidence = (entry[field] for field in ("page_key", "text", "blank", "confidence"))
@@ -382,27 +468,59 @@ def submit(path, file, engine, replace=False):
             ).fetchall()
             if not exported:
                 raise ValueError(f"Unknown transcription page key: {key}")
+            lease = entry.get("lease")
+            if lease is not None and not isinstance(lease, str):
+                raise ValueError("Invalid lease token")
+            claim = db.execute("SELECT holder, lease, expires, stale_transcript FROM transcribe_claim WHERE page_key=?",
+                               (key,)).fetchone()
+            live = claim and datetime.fromisoformat(claim["expires"]) > queue._now()
+            owned = live and lease is not None and claim["lease"] == lease and holder in (None, claim["holder"])
+            if owned:
+                db.execute("DELETE FROM transcribe_claim WHERE page_key=? AND lease=?", (key, lease))
             prompt = exported["prompt_version"]
             previous = _current(db, key)
-            same_text = previous and previous["text"] == text and previous["blank"] == blank
-            if previous and not same_text and not replace:
-                raise ValueError(f"Transcript already exists for {key}; use --replace to revise it")
-            if same_text and (previous["engine"], previous["prompt_version"], previous["confidence"]) == (
-                    engine, prompt, confidence):
+            same_text = bool(previous and previous["text"] == text and bool(previous["blank"]) == blank)
+            # A batch whose lease lost the page to a newer holder may still add
+            # text, but it must not overwrite a different transcript.
+            if previous and not same_text and live and not owned and lease is not None:
+                raise ValueError("Stale lease cannot replace a different transcript")
+            # The live holder read the page under its own reservation. Text that an
+            # expired lease wrote in the meantime does not make it fail its batch.
+            stale_first = bool(owned and previous and not previous["verified"]
+                               and previous["id"] == claim["stale_transcript"])
+            if previous and not same_text and not stale_first:
+                if previous["verified"]:
+                    if not replace_verified:
+                        raise ValueError(
+                            f"Transcript for {key} was verified by the user; use --replace-verified to replace it"
+                        )
+                elif not replace:
+                    raise ValueError(f"Transcript already exists for {key}; use --replace to revise it")
+            new_verified = int(bool(same_text and previous["verified"]))
+            new_checked = int(bool(checked or (same_text and previous["checked"])))
+            if same_text and (
+                previous["engine"], previous["prompt_version"], previous["confidence"], int(bool(previous["checked"]))
+            ) == (engine, prompt, confidence, new_checked):
                 unchanged += 1
                 continue
             cursor = db.execute(
-                """INSERT INTO transcript(page_key, engine, prompt_version, text, confidence, blank, verified, submitted)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (key, engine, prompt, text, confidence, blank, int(bool(same_text and previous["verified"])), store._now()),
+                """INSERT INTO transcript(page_key, engine, prompt_version, text, confidence, blank,
+                                          verified, checked, submitted)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (key, engine, prompt, text, confidence, blank, new_verified, new_checked, store._now()),
             )
             db.execute("INSERT OR REPLACE INTO transcript_current VALUES (?, ?)", (key, cursor.lastrowid))
+            if live and not owned and lease is not None:
+                db.execute("UPDATE transcribe_claim SET stale_transcript=? WHERE page_key=?", (cursor.lastrowid, key))
             current = _current(db, key)
             for page in pages:
                 locator = store._locator(page["relpath"], "pdf", page["page"])
                 _activate_page(db, page["document"], page["page"], locator, current)
+            changed_keys.append(key)
             submitted += 1
-    return {"submitted": submitted, "unchanged": unchanged}
+    # Unchanged entries too: an earlier export may have failed after its commit.
+    return _export_after_commit(path, [entry["page_key"] for entry in entries],
+                                {"submitted": submitted, "unchanged": unchanged})
 
 
 def verify(path, key):
@@ -411,7 +529,32 @@ def verify(path, key):
         if not current:
             raise ValueError(f"No cached transcript for {key}")
         db.execute("UPDATE transcript SET verified = 1 WHERE id = ?", (current["id"],))
-    return {"page_key": key, "verified": True}
+    return _export_after_commit(path, [key], {"page_key": key, "verified": True})
+
+
+def check(path, key, engine, revision):
+    engine = _validate_engine(engine)
+    with store.connect(path, write=True) as db:
+        current = _current(db, key)
+        if not current:
+            raise ValueError(f"No cached transcript for {key}")
+        if current["id"] != revision:
+            raise ValueError("Transcript revision changed. Export the page again")
+        if current["verified"]:
+            result = {
+                "page_key": key,
+                "verified": True,
+                "checked": bool(current["checked"]),
+                "changed": False,
+                "message": "Transcript is already verified; left unchanged",
+            }
+        else:
+            changed = not bool(current["checked"])
+            if changed:
+                db.execute("UPDATE transcript SET checked = 1 WHERE id = ?", (current["id"],))
+            result = {"page_key": key, "checked": True, "verified": False, "changed": changed, "engine": engine}
+    # Also when nothing changed: an earlier export may have failed after its commit.
+    return _export_after_commit(path, [key], result)
 
 
 def status(path):

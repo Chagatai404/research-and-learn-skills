@@ -1,6 +1,6 @@
 # What has been tested
 
-Last updated 2026-12-08.
+Last updated 2026-12-13.
 
 | Area | Status | Detail |
 |---|---|---|
@@ -13,6 +13,8 @@ Last updated 2026-12-08.
 | Obsidian 1.15.1 on Windows | Partly tested | Generated pages, list queries and a route map opened. Sorting of longer lists was not checked |
 | Saved desktop layouts | Not automated | Arrange the panes once, then save them with Obsidian's Workspaces feature |
 | Filing a handwritten notebook | Automated tests only | Not yet tried with a notebook that is open on a real tablet. It moves only after you confirm that the tablet has synced, and it can be undone |
+| Saving read pages and rebuilding the index | Tested once | On a copy of a real index: the upgrade saved 117 read pages and two reading rules to the transcripts folder, and a rebuild restored all of them |
+| Reading scanned pages across normal sessions | Not measured yet | The reading order and permissions have automated tests. How many pages get read in everyday use is not known yet |
 | Sync delay on a tablet | Not measured | |
 | iPad | Not tested | |
 | Starting in Codex and continuing in Claude Code | Not tested end to end | Both use the same files and commands |

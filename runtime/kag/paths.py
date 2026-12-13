@@ -44,7 +44,7 @@ def validate_root(root: Path):
 def validate_db(path: Path, roots=()):
     if any(path.is_relative_to(root) for root in roots):
         raise ValueError(f"KAG database must be outside registered source roots: {path}")
-    if any((parent / ".obsidian").is_dir() for parent in path.parents):
+    if any((parent / ".obsidian").is_dir() for parent in (path, *path.parents)):
         raise ValueError(f"KAG database must be outside an Obsidian vault: {path}")
 
 

@@ -21,7 +21,17 @@ Run every command below from the plugin root. Replace the words in capitals.
    - `attention`: do what the user asked first if it does not depend on the item. Then raise the items briefly, together, with your recommendation. Each item's `action` gives the command.
    - `not_set_up`: nothing is attached. Continue without the index, and offer to attach a folder when the user works on a course or project.
 3. A report lists five names per item and at most twelve items. Run `python scripts/workspace.py sync --all` to see every open name before acting on the full list.
-4. To find something in the user's material, run `python scripts/workspace.py retrieve "QUESTION" --scope-id SCOPE_ID --limit 5`. Open only the pages you need. `machine, unverified` text is for finding a page: read the page image before you teach from it or cite it.
+4. To find something in the user's material, run `python scripts/workspace.py retrieve "QUESTION" --scope-id SCOPE_ID --limit 5`. Open only the pages you need. Follow the checks below before teaching from or citing a `machine, unverified` passage.
+
+## Reading scanned pages
+
+`read_automatically` lists only scopes set to `auto` that still have unread pages, with a count for each. Sync omits the field when there are none. For a scope absent from the list, `python scripts/workspace.py kag transcribe permission SCOPE_ID` shows its mode, and `python scripts/workspace.py kag transcribe plan --scope-id SCOPE_ID` shows what is left.
+
+- With `auto`, answer the user's question first. Then read one batch of up to 10 pending pages for the session's topic without asking. Run `python scripts/workspace.py kag transcribe next --scope-id SCOPE_ID --topic "TOPIC" --limit 10`, then `python scripts/workspace.py kag transcribe submit FILE --engine MODEL`. Afterward, give one line such as “I read 10 new pages of QC101. 35 are left.”
+- With `ask`, offer once and give the page count. If the user agrees, use the same batch commands. With `never`, skip the batch.
+- If the host cannot see images, skip the batch and say so.
+
+Before teaching from or citing `machine, unverified` text, run `python scripts/workspace.py kag transcribe page LOCATOR` and compare the text with the image. Use the locator from `retrieve`, such as `notes.pdf#page=4`. If the text is right, run `python scripts/workspace.py kag transcribe check PAGE_KEY --engine MODEL --revision REVISION`, where `REVISION` is the `revision` field in `page.json` or in the `page` output. If it needs correction, submit the revised text with `--replace --checked`. Never replace a transcript the user verified. If you cannot see the image, say so and leave that passage out.
 
 ## What you may do without asking
 
@@ -41,7 +51,8 @@ The index is yours to keep right. The user's files are theirs.
 | `late_edits` | Tell the user that both copies exist. Change nothing. Once they know: `python scripts/workspace.py sync --accept ITEM_ID`. |
 | `broken_links` | These links worked at an earlier sync. Repair a link when exactly one note can be meant. Ask about the rest. |
 | `sync_conflicts` | Show the difference. Never choose a version yourself. |
-| `pages_to_transcribe` | Offer it once, with the number of pages. It uses the model. When the user agrees: `python scripts/workspace.py kag transcribe next --scope-id SCOPE_ID`. |
+| `pages_to_transcribe` | Follow [Reading scanned pages](#reading-scanned-pages) for the session's scope. The detail gives each scope's page count and mode. Scopes set to `never` are omitted. |
+| `transcripts_incomplete` | Report the listed files, the problem and the command the entry gives (`python scripts/workspace.py kag transcripts import`, then `kag transcripts export` when pages are not saved). Do not move, rename or delete anything in the transcripts folder yourself unless the user asks. Files from a newer version need an updated Research and Learn. |
 | `unreadable_files` | `python scripts/workspace.py kag status` shows missing tools. A file may also be damaged. |
 | `unreadable_folders` | Report which folders could not be checked. Their existing index entries are kept. Broken-link checks resume when the vault can be read. |
 | `profile_unreadable` | Report the learner profile error. The document index is still available. |

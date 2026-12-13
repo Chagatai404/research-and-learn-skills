@@ -16,7 +16,7 @@ from pathlib import Path
 from runtime.contracts import STATE_DIR_NAME
 from runtime.documents._paths import chosen_path
 
-from . import extract, paths, transcribe
+from . import extract, paths, transcribe, transcripts
 
 DEFAULT_DB = Path.home() / STATE_DIR_NAME / "kag.sqlite3"
 SCOPES = ("course", "project", "knowledge")
@@ -112,7 +112,7 @@ def _open_readonly(path):
 
 
 @contextmanager
-def connect(path, *, write=False, new_root=None):
+def connect(path, *, write=False, new_root=None, auto_import=True):
     path = paths.normalize(path)
     candidate_roots = [new_root] if new_root is not None else []
     paths.validate_db(path, candidate_roots)
@@ -137,6 +137,11 @@ def connect(path, *, write=False, new_root=None):
         paths.validate_db(path, _source_roots(db) + candidate_roots)
         if write or not exists:
             _initialize(db)
+        if write and auto_import and transcripts.pending(db, path):
+            # Restore or save permanent transcripts in short transactions of their own, then start again.
+            db.commit()
+            transcripts.catch_up(path)
+            db.execute("BEGIN IMMEDIATE")
         yield db
 
 
@@ -205,6 +210,21 @@ def require_scope(db, scope_id):
         raise ValueError(f"Unknown KAG scope: {scope_id}")
 
 
+def reject_wildcard_scope_id(scope_id):
+    if scope_id == "*":
+        raise ValueError("Scope ID '*' is reserved for kind defaults. Choose a different scope ID.")
+
+
+def validate_scope_id(db, scope_id):
+    """Require a plain name for a new scope ID. Registered IDs from older releases stay usable."""
+    reject_wildcard_scope_id(scope_id)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source'").fetchone() and db.execute(
+            "SELECT 1 FROM source WHERE scope_id = ? LIMIT 1", (scope_id,)).fetchone():
+        return
+    if not re.fullmatch(r"[\w-]+", scope_id):
+        raise ValueError(f"Invalid scope ID {scope_id!r}. Use letters, digits, underscores or hyphens.")
+
+
 def _check_scope_kind(db, scope_kind, scope_id):
     other = db.execute("SELECT scope_kind FROM source WHERE scope_id = ? AND scope_kind != ? LIMIT 1",
                        (scope_id, scope_kind)).fetchone()
@@ -221,14 +241,16 @@ def invalidate_links(db, document):
 
 
 def add_source(path, root, scope_kind, scope_id, include=(), exclude=()):
+    scope_id = scope_id.strip()
+    reject_wildcard_scope_id(scope_id)
+    if scope_kind not in SCOPES:
+        raise ValueError("Choose a valid scope kind")
     root = chosen_path(Path(root).expanduser())
     paths.validate_root(root)
-    scope_id = scope_id.strip()
-    if scope_kind not in SCOPES or not scope_id:
-        raise ValueError("Choose a valid scope and a nonempty scope ID")
     with connect(path, write=True, new_root=root) as db:
         if any(Path(source["root"]) == root for source in _sources(db)):
             raise ValueError(f"Source is already registered: {root}")
+        validate_scope_id(db, scope_id)
         _check_scope_kind(db, scope_kind, scope_id)
         cursor = db.execute(
             "INSERT INTO source(root, scope_kind, scope_id, include, exclude, added, identity) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -510,17 +532,19 @@ def _index_notebook(db, source_id, root, file, relpath, old, counts, dry_run, re
         info = file.lstat()
         if paths.is_link(info) or not stat.S_ISREG(info.st_mode):
             return False
-        pages = transcribe.notebook_pages(root, file)
+        pages, newest = transcribe.notebook_content(root, file)
         keys = [key for key, *_ in pages]
         digest = hashlib.sha256(json.dumps(keys).encode("ascii")).hexdigest()
         if recover(digest, "finenotes", info, "finenotes"):
+            if not dry_run:
+                db.execute("UPDATE document SET mtime=? WHERE source=? AND relpath=?", (newest, source_id, relpath))
             return True
         if old and not old["missing_since"] and old["sha256"] == digest and old["kind"] == "finenotes":
             counts["unchanged"] += 1
             _record_status(counts, old["status"])
             if not dry_run:
                 db.execute("UPDATE document SET mtime = ?, size = ?, ctime = ? WHERE id = ?",
-                           (info.st_mtime_ns, info.st_size, info.st_ctime_ns, old["id"]))
+                           (newest, info.st_size, info.st_ctime_ns, old["id"]))
             return True
         keyed = [(number, key) for number, key in enumerate(keys, 1) if key]
         has_cache = _table_sql(db, "transcript_current")
@@ -541,6 +565,8 @@ def _index_notebook(db, source_id, root, file, relpath, old, counts, dry_run, re
     if not dry_run:
         counts["extractions"] += 1
         document = _store_result(db, source_id, relpath, "finenotes", digest, info, result, None, old)
+        if digest is not None:
+            db.execute("UPDATE document SET mtime=? WHERE id=?", (newest, document))
         if keyed:
             db.executemany("UPDATE page SET needs_transcription = 1 WHERE document = ? AND page = ?",
                            ((document, number) for number, _ in keyed))
@@ -827,7 +853,9 @@ def _excerpt(text, term):
 def provenance_sql(db):
     """SQL expressions and joins giving each chunk its transcript provenance and confidence."""
     if _table_sql(db, "transcript_chunk"):
-        return ("""CASE WHEN t.verified = 1 THEN 'verified'
+        checked = ("WHEN t.checked = 1 THEN 'machine, checked' "
+                   if "checked" in {row[1] for row in db.execute("PRAGMA table_info(transcript)")} else "")
+        return (f"""CASE WHEN t.verified = 1 THEN 'verified' {checked}
                         WHEN t.id IS NOT NULL THEN 'machine, unverified' ELSE 'text-layer' END""",
                 "t.confidence",
                 "LEFT JOIN transcript_chunk tc ON tc.chunk_id = chunk.rowid "
@@ -943,7 +971,8 @@ def status(path):
     with connect(path) as db:
         predicate = active(db)
         counts = dict.fromkeys(("ok", "unsupported", "needs_transcription", "error"), 0)
-        counts.update(db.execute(f"SELECT status, count(*) FROM document d WHERE {predicate} GROUP BY status").fetchall())
+        counts.update(db.execute(f"SELECT {transcribe.scan_status_sql(db)}, count(*) FROM document d "
+                                 f"WHERE {predicate} GROUP BY 1").fetchall())
         totals = {table: db.execute(
             f"SELECT count(*) FROM {table} JOIN document d ON d.id = {table}.document WHERE {predicate}"
         ).fetchone()[0] for table in ("page", "chunk")}

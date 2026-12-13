@@ -6,6 +6,8 @@ Usage:
 
 QUESTIONS.json is [{"question", "scope_id", "relevant": [locator substrings]}]. A passage is a hit
 when its locator contains any listed substring. The report is JSON with measured values only.
+Questions may carry "tags" (a list of names); the report then adds "by_tag" with the same measures
+for the questions under each tag.
 """
 
 import argparse
@@ -50,6 +52,7 @@ def _summarise(ranks, latencies):
 
 def evaluate(questions, kag_db, profile_db=None, limit=8):
     runs = {"lexical_ask": ([], []), "retrieve": ([], [])}
+    tagged = {}
     for item in questions:
         scope, relevant = item.get("scope_id"), item["relevant"]
         started = time.perf_counter()
@@ -60,7 +63,15 @@ def evaluate(questions, kag_db, profile_db=None, limit=8):
         hybrid = retrieve.retrieve(kag_db, item["question"], profile_db, scope, limit=limit)["passages"]
         runs["retrieve"][1].append(time.perf_counter() - started)
         runs["retrieve"][0].append(_first_hit([p["locator"] for p in hybrid], relevant))
-    return {name: _summarise(*values) for name, values in runs.items()}
+        for tag in set(item.get("tags", ())):
+            tagged.setdefault(tag, []).append(len(runs["retrieve"][0]) - 1)
+    report = {name: _summarise(*values) for name, values in runs.items()}
+    if tagged:
+        report["by_tag"] = {
+            tag: {name: _summarise([ranks[i] for i in rows], [latencies[i] for i in rows])
+                  for name, (ranks, latencies) in runs.items()}
+            for tag, rows in sorted(tagged.items())}
+    return report
 
 
 def _demo(workdir):
