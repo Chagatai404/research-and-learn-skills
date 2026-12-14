@@ -28,6 +28,7 @@ import json
 import os
 import re
 import stat
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -44,6 +45,8 @@ IMPORT_BATCH = 100        # files applied per write transaction
 EXPORT_BATCH = 200        # transcripts read per read transaction
 RETRY = timedelta(minutes=10)  # wait before an automatic export retries after a failure
 SETTLED = 2_000_000_000   # ns; a folder changed more recently than this is listed again next time
+REPLACE_ATTEMPTS = 5      # Windows refuses to replace a file another process is reading: try again
+REPLACE_PAUSE = 0.01      # s, doubled after each refusal: at most 150 ms in all
 _PAGE_KEY = re.compile(r"[a-f0-9]{64}")
 _RULE_MODES = {"require", "ignore"}
 _PERMISSION_MODES = {"auto", "ask", "never"}
@@ -248,7 +251,14 @@ def _replace(target: Path, content: bytes):
     temp = target.with_name(f".rl-transcript-{uuid4().hex}.tmp")
     try:
         publish(temp, content)
-        os.replace(temp, target)
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                os.replace(temp, target)
+                break
+            except PermissionError:  # usually another process reading the file for a moment
+                if attempt == REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(REPLACE_PAUSE * 2 ** attempt)
     finally:
         temp.unlink(missing_ok=True)
 
