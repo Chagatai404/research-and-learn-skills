@@ -21,7 +21,7 @@ Run every command below from the plugin root. Replace the words in capitals.
    - `attention`: do what the user asked first if it does not depend on the item. Then raise the items briefly, together, with your recommendation. Each item's `action` gives the command.
    - `not_set_up`: nothing is attached. Continue without the index, and offer to attach a folder when the user works on a course or project.
 3. A report lists five names per item and at most twelve items. Run `python scripts/workspace.py sync --all` to see every open name before acting on the full list.
-4. To find something in the user's material, run `python scripts/workspace.py retrieve "QUESTION" --scope-id SCOPE_ID --limit 5`. Open only the pages you need. Follow the checks below before teaching from or citing a `machine, unverified` passage.
+4. To find something in the user's material, run `python scripts/workspace.py retrieve "QUESTION" --scope-id SCOPE_ID --limit 5`. Add `--also` texts written from the question alone, never copied from results: its key terms in English (the translation, if the question is in another language), the same terms in the material's other language if it has one (for example Turkish), and one sentence a good answer would contain. Open only the pages you need. Follow the checks below before teaching from or citing a `machine, unverified` passage.
 
 ## Reading scanned pages
 

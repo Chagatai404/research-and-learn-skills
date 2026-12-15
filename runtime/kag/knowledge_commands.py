@@ -23,6 +23,9 @@ def _options(parser, scope=True):
 def add_commands(subparsers):
     ask = subparsers.add_parser("retrieve", help="Retrieve passages using the index and the concept graph")
     ask.add_argument("question")
+    ask.add_argument("--also", action="append", default=[], metavar="TEXT",
+                     help="Another wording searched with the question, such as terms in another language "
+                          "or a sentence a good answer would contain (repeatable)")
     ask.add_argument("--goal")
     ask.add_argument("--budget", type=int, default=6000, help="Maximum characters of passage text")
     ask.add_argument("--limit", type=int, default=8)
@@ -50,7 +53,7 @@ def dispatch(args) -> dict:
     command = args.kag_knowledge_command
     if command == "retrieve":
         return retrieve.retrieve(args.kag_db, args.question, args.profile, args.scope_id,
-                                 args.goal, args.budget, args.limit)
+                                 args.goal, args.budget, args.limit, also=args.also)
     if command == "kag-link":
         return knowledge.link(args.kag_db, args.profile, args.scope_id)
     if command == "sync":

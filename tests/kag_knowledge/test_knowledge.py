@@ -276,6 +276,111 @@ class RetrievalTests(KnowledgeTestBase):
         self.assertEqual([c["id"] for c in result["concepts"]], ["qb", "had"])
         self.assertTrue(result["concepts"][0]["goal_target"])
 
+    def test_also_finds_a_passage_the_question_misses(self):
+        self.write("QC", "tr.md", "Kuantum kapısı bir kübiti eşit süperpozisyona getirir.")
+        self.ingest()
+        question = "What does a quantum gate do to a qubit?"
+        plain = retrieve.retrieve(self.kag, question, None, scope_id="QC")
+        self.assertNotIn("tr.md", {p["locator"] for p in plain["passages"]})
+        self.assertNotIn("also", plain)
+        widened = retrieve.retrieve(self.kag, question, None, scope_id="QC",
+                                    also=["kuantum kapısı süperpozisyon"])
+        self.assertIn("tr.md", {p["locator"] for p in widened["passages"]})
+        self.assertEqual(widened["also"], ["kuantum kapısı süperpozisyon"])
+        found = next(p for p in widened["passages"] if p["locator"] == "tr.md")
+        self.assertIn("kuantum", found["why"])
+
+    def test_empty_or_stopword_also_changes_nothing(self):
+        plain = retrieve.retrieve(self.kag, "Hadamard gate", self.profile, scope_id="QC")
+        for also in ([], ["", "   "], ["what is the"]):
+            result = retrieve.retrieve(self.kag, "Hadamard gate", self.profile, scope_id="QC", also=also)
+            self.assertEqual([p["locator"] for p in result["passages"]],
+                             [p["locator"] for p in plain["passages"]])
+            self.assertEqual([p["score"] for p in result["passages"]], [p["score"] for p in plain["passages"]])
+        self.assertNotIn("also", retrieve.retrieve(self.kag, "Hadamard gate", self.profile, also=[]))
+        ignored = retrieve.retrieve(self.kag, "Hadamard gate", self.profile, also=["what is the"])
+        self.assertEqual(ignored["also"], [])
+        self.assertEqual(ignored["also_notes"], ["--also text 1 ignored: it has no search terms"])
+
+    def test_also_texts_are_deduplicated_after_folding(self):
+        same = retrieve.retrieve(self.kag, "Hadamard gate", None, scope_id="QC",
+                                 also=["hadamard GATE!", "superposition", "Superposition.", "SUPERPOSITION"])
+        self.assertEqual(same["also"], ["superposition"])
+        self.assertEqual(same["also_notes"], [
+            "--also text 1 ignored: it has the same terms as the question",
+            "--also text 3 ignored: it has the same terms as an earlier --also text",
+            "--also text 4 ignored: it has the same terms as an earlier --also text"])
+        once = retrieve.retrieve(self.kag, "Hadamard gate", None, scope_id="QC", also=["superposition"])
+        self.assertEqual([p["score"] for p in same["passages"]], [p["score"] for p in once["passages"]])
+
+    def test_also_is_capped_in_number_and_length(self):
+        texts = [f"word{n} qubit" for n in range(7)]
+        result = retrieve.retrieve(self.kag, "Hadamard gate", None, also=texts + ["x" * 400])
+        self.assertEqual(result["also"], texts[:retrieve.MAX_ALSO])
+        self.assertIn("--also text 6 ignored: at most 5 texts are searched", result["also_notes"])
+        self.assertIn("--also text 8 cut to 300 characters", result["also_notes"])
+        self.assertEqual(len(result["also_notes"]), 4)
+
+    def test_why_and_concepts_say_when_they_came_from_also(self):
+        result = retrieve.retrieve(self.kag, "superposition", self.profile, scope_id="QC",
+                                   also=["Walsh transform rotation", "qubit unit vector"])
+        why = {p["locator"]: p["why"] for p in result["passages"]}
+        self.assertIn("lexical match on: superposition (also matched by --also)", why["gates.md"])
+        self.assertTrue(why["qubits.md"].startswith("lexical match on --also: "))
+        concepts = {c["id"]: c for c in result["concepts"]}
+        self.assertTrue(concepts["had"]["from_also"])
+        plain = retrieve.retrieve(self.kag, "Hadamard gate", self.profile, scope_id="QC")
+        self.assertNotIn("from_also", plain["concepts"][0])
+
+    def test_dotless_i_matches_upper_case_and_ascii_text(self):
+        self.write("QC", "upper.md", "ISI KAPISI tablosu")
+        self.write("QC", "lower.md", "ısı kapısı tablosu")
+        self.ingest()
+        found = retrieve.retrieve(self.kag, "unrelated", None, scope_id="QC", also=["ısı kapısı"])
+        self.assertTrue({"upper.md", "lower.md"} <= {p["locator"] for p in found["passages"]})
+        self.assertEqual(retrieve._terms("kapısı"), ["kapısı", "kapisi"])
+
+    def test_ranked_inside_fts_equals_ranking_every_match(self):
+        for index in range(40):
+            self.write("QC", f"many/n{index}.md", f"Hadamard note {index} " + "gate " * (index % 5))
+        self.write("QC", "one.md", "\n".join(f"Hadamard gate line {n} " + "filler " * 300 for n in range(20)))
+        for index in range(40):
+            self.write("OTHER", f"x/n{index}.md", f"Hadamard gate elsewhere {index}")
+        self.ingest()
+        terms = retrieve._terms("Hadamard gate")
+
+        def every_match(db, scope_id, pool):
+            """The 1.5.0 query: join and order every match."""
+            scope = " AND " + store.active(db) + (" AND s.scope_id = ?" if scope_id is not None else "")
+            rows = db.execute(f"{retrieve._select(db)} WHERE chunk MATCH ?{scope} ORDER BY bm25(chunk), "
+                              "chunk.rowid", ('"hadamard" OR "gate"', *((scope_id,) if scope_id else ())))
+            return [p["chunk"] for p in retrieve._passages(rows, pool)]
+        with store.connect(self.kag) as db:
+            db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)   # SQLite before 3.32
+            for scope_id in ("QC", "OTHER", None):
+                for pool in (1, 5, 20, 400):
+                    for overfetch in (1, 2, 10):   # small values force the fallback to every match
+                        with patch.object(retrieve, "OVERFETCH", overfetch):
+                            self.assertEqual([p["chunk"] for p in retrieve._lexical(db, terms, scope_id, pool)],
+                                             every_match(db, scope_id, pool), (scope_id, pool, overfetch))
+
+    def test_large_limit_in_a_narrow_scope_with_few_sql_variables(self):
+        # Over 999 matching passages in another scope, so a narrow scope cannot fill its pool from them.
+        self.write("OTHER", "big.md", "\n".join(f"Hadamard gate elsewhere {n} " + "word " * 220
+                                              for n in range(1300)))
+        self.ingest()
+        original = store.sqlite3.connect
+
+        def limited(*args, **kwargs):
+            connection = original(*args, **kwargs)
+            connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+            return connection
+        with patch.object(store.sqlite3, "connect", limited):
+            for limit in (8, 100, 500):
+                result = retrieve.retrieve(self.kag, "Hadamard gate", None, scope_id="QC", limit=limit,
+                                           also=["superposition qubit"])
+                self.assertTrue(result["passages"])
+
 
 class CommandTests(KnowledgeTestBase):
     def test_cli_surface(self):
@@ -293,6 +398,9 @@ class CommandTests(KnowledgeTestBase):
         self.assertEqual(run("kag-link", *common)["mentions_added"], 1)
         found = run("retrieve", "Hadamard gate", "--scope-id", "QC", "--budget", "500", *common)
         self.assertEqual(found["passages"][0]["locator"], "a.md")
+        widened = run("retrieve", "unrelated words", "--also", "Hadamard", "--also", "superposition",
+                      "--scope-id", "QC", *common)
+        self.assertEqual((widened["also"], widened["passages"][0]["locator"]), (["Hadamard", "superposition"], "a.md"))
         proposals = self.base / "proposals.json"
         proposals.write_text(json.dumps([{"title": "Hadamard gate", "locator": "wrong.md",
                                           "purpose": "retrieval"}]), encoding="utf-8")

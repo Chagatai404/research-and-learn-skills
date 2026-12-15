@@ -13,6 +13,10 @@ RRF_K = 60
 TIERS = ("direct", "concept", "prerequisite")
 PASSAGE_CHARS = 1200   # longest excerpt returned for one passage
 MIN_TAIL_CHARS = 200   # do not squeeze a final passage into less than this
+MAX_ALSO = 5           # --also texts searched; further ones are ignored with a note
+MAX_ALSO_CHARS = 300   # longer --also texts are cut to this length with a note
+OVERFETCH = 10         # FTS ranks pool * OVERFETCH matches before rows are joined
+JOIN_BATCH = 500       # rowids bound per join query (SQLite before 3.32 allows 999 variables)
 QUESTION_STOPWORDS = frozenset("""
 a an the of in on at to is are was were be been do does did what which who whom how why when where
 and or for with from by about as it its this that these those can could should would will you i me
@@ -23,9 +27,37 @@ my we our your explain tell show give please define describe
 def _terms(question):
     seen = []
     for token in knowledge.fold_tokens(question):
-        if len(token) > 1 and token not in QUESTION_STOPWORDS and token not in seen:
-            seen.append(token)
+        # Dotless ı has no decomposition, so "KAPISI" and ASCII "kapisi" fold to "kapisi": search that too.
+        for term in (token, token.replace("ı", "i")):
+            if len(term) > 1 and term not in QUESTION_STOPWORDS and term not in seen:
+                seen.append(term)
     return seen
+
+
+def _wordings(question, also):
+    """The --also texts to search, and notes on the ones not searched or shortened.
+
+    A text is skipped when it has no search terms, the same terms as the question, or the same terms
+    as an earlier text (after the same folding the query uses); at most MAX_ALSO are searched."""
+    used, notes = [], []
+    question_key = tuple(sorted(_terms(question)))
+    seen = set()
+    for number, raw in enumerate(also, 1):
+        text = (raw or "").strip()
+        if len(text) > MAX_ALSO_CHARS:
+            text = text[:MAX_ALSO_CHARS].rstrip()
+            notes.append(f"--also text {number} cut to {MAX_ALSO_CHARS} characters")
+        key = tuple(sorted(_terms(text)))
+        reason = ("it has no search terms" if not key
+                  else "it has the same terms as the question" if key == question_key
+                  else "it has the same terms as an earlier --also text" if key in seen
+                  else f"at most {MAX_ALSO} texts are searched" if len(used) >= MAX_ALSO else None)
+        if reason:
+            notes.append(f"--also text {number} ignored: {reason}")
+            continue
+        seen.add(key)
+        used.append(text)
+    return used, notes
 
 
 def _normalise(text):
@@ -80,6 +112,28 @@ def _lexical(db, terms, scope_id, pool):
     extra = (scope_id,) if scope_id is not None else ()
     if store._fts_enabled(db):
         query = " OR ".join(f'"{term}"' for term in terms)
+        # Rank inside FTS first (cheap: no joins), then join and scope-filter only the best matches,
+        # in batches below SQLite's variable limit. When they do not fill the pool (narrow scope,
+        # duplicates, one document's passages), rank every match, so the result always equals ranking
+        # every match.
+        fetch = pool * OVERFETCH
+        ranked = [row[0] for row in db.execute(
+            "SELECT rowid FROM chunk WHERE chunk MATCH ? ORDER BY bm25(chunk), rowid LIMIT ?", (query, fetch))]
+        found = {}
+        for start in range(0, len(ranked), JOIN_BATCH):
+            batch = ranked[start:start + JOIN_BATCH]
+            found.update((row["rowid"], row) for row in db.execute(
+                f"{_select(db)} WHERE chunk.rowid IN ({','.join('?' * len(batch))}){scope}", (*batch, *extra)))
+        consumed = []
+
+        def rows_in_order():
+            for rowid in ranked:
+                consumed.append(rowid)
+                if rowid in found:
+                    yield found[rowid]
+        passages = _passages(rows_in_order(), pool)
+        if len(ranked) < fetch or len(consumed) < len(ranked):
+            return passages
         rows = db.execute(f"{_select(db)} WHERE chunk MATCH ?{scope} ORDER BY bm25(chunk), chunk.rowid",
                           (query, *extra))
         return _passages(rows, pool)
@@ -121,16 +175,28 @@ def _question_nodes(nodes, question):
 
 
 def retrieve(kag_db, question, profile_db=None, scope_id=None, goal=None,
-             budget_chars=6000, limit=8):
+             budget_chars=6000, limit=8, also=()):
+    """``also``: further wordings of the question (other-language terms, an answer sentence). Each is
+    searched like the question and its ranked list is fused with the others."""
     if limit < 1 or budget_chars < 1:
         raise ValueError("limit and budget must be positive")
+    given = bool(also)
+    also, also_notes = _wordings(question, also)
     terms = _terms(question)
+    also_terms = [_terms(text) for text in also]
+    excerpt_terms = list(dict.fromkeys(terms + [term for group in also_terms for term in group]))
     with store.connect(Path(kag_db)) as db:
         store.require_scope(db, scope_id)
         profile = knowledge.open_profile(profile_db)
         try:
             nodes = knowledge.scope_nodes(db, knowledge.load_nodes(profile), scope_id)
             named = _question_nodes(nodes, question)
+            from_also = set()
+            for text in also:
+                known = {node["id"] for node, _ in named}
+                extra = [pair for pair in _question_nodes(nodes, text) if pair[0]["id"] not in known]
+                from_also.update(node["id"] for node, _ in extra)
+                named += extra
             targets = set(knowledge.goal_targets(profile, goal, scope_id))
             named.sort(key=lambda pair: (pair[0]["id"] not in targets, pair[0]["id"]))
             named_ids = {node["id"] for node, _ in named}
@@ -143,28 +209,39 @@ def retrieve(kag_db, question, profile_db=None, scope_id=None, goal=None,
             if profile is not None:
                 profile.close()
         pool = max(limit * 4, 20)
-        ranked = {tier: [] for tier in TIERS}
+        # One ranked list per question wording; the concept and prerequisite lists each concatenate
+        # their nodes' passages. Every --also list weighs as much as the question's: on 40 labelled
+        # questions with texts written blind, equal weight gave hit@5 28/40 against 24/40 when all
+        # --also lists shared a weight of 1 or 0.5 (Turkish 10/13 against 6/13).
+        lists = [("direct", []) for _ in range(1 + len(also))] + [("concept", []), ("prerequisite", [])]
         why = {}
 
-        def add(tier, passages, reason):
+        def add(slot, passages, reason):
+            tier, keys = lists[slot]
             for passage in passages:
                 key = passage["chunk"]
-                ranked[tier].append(key)
+                keys.append(key)
                 entry = why.setdefault(key, {"passage": passage, "reasons": {}})
+                if 0 < slot <= len(also) and tier in entry["reasons"]:
+                    if "--also" not in entry["reasons"][tier]:
+                        entry["reasons"][tier] += " (also matched by --also)"
+                    continue
                 entry["reasons"].setdefault(tier, reason)
-        add("direct", _lexical(db, terms, scope_id, pool), "lexical match on: " + ", ".join(terms))
+        add(0, _lexical(db, terms, scope_id, pool), "lexical match on: " + ", ".join(terms))
+        for slot, group in enumerate(also_terms, 1):
+            add(slot, _lexical(db, group, scope_id, pool), "lexical match on --also: " + ", ".join(group))
         for node, alias in named:
             label = repr(node["title"]) + (" (goal target)" if node["id"] in targets else "")
-            add("concept", _linked(db, node["id"], scope_id, terms, pool),
+            add(-2, _linked(db, node["id"], scope_id, excerpt_terms, pool),
                 f"mentions concept {label} as {alias!r}")
         for prereq, owner in prerequisites.items():
-            add("prerequisite", _linked(db, prereq, scope_id, terms, pool),
+            add(-1, _linked(db, prereq, scope_id, excerpt_terms, pool),
                 f"mentions {nodes[prereq]['title']!r}, a prerequisite of {nodes[owner]['title']!r}")
-    # Reciprocal rank fusion over the three ranked lists.
+    # Reciprocal rank fusion over the ranked lists.
     fused = {}
-    for tier in TIERS:
+    for _, keys in lists:
         seen = set()
-        for key in ranked[tier]:
+        for key in keys:
             if key not in seen:
                 seen.add(key)
                 fused[key] = fused.get(key, 0.0) + 1.0 / (RRF_K + len(seen))
@@ -190,7 +267,7 @@ def retrieve(kag_db, question, profile_db=None, scope_id=None, goal=None,
         key = entry["key"]
         passage = why[key]["passage"]
         remaining = budget_chars - used
-        text = _excerpt(passage["text"], terms)
+        text = _excerpt(passage["text"], excerpt_terms)
         if len(text) > remaining:
             if passages and remaining < MIN_TAIL_CHARS:
                 break
@@ -205,11 +282,17 @@ def retrieve(kag_db, question, profile_db=None, scope_id=None, goal=None,
         used += len(text)
         if used >= budget_chars:
             break
-    return {
+    result = {
         "question": question, "mode": "knowledge" if nodes else "lexical",
         "concepts": [{"id": node["id"], "title": node["title"], "kind": node["kind"],
-                      "matched": alias, "goal_target": node["id"] in targets} for node, alias in named],
+                      "matched": alias, "goal_target": node["id"] in targets,
+                      **({"from_also": True} if node["id"] in from_also else {})} for node, alias in named],
         "prerequisites": [{"id": prereq, "title": nodes[prereq]["title"], "of": owner}
                           for prereq, owner in prerequisites.items()],
         "passages": passages, "budget_chars": budget_chars, "used_chars": used, "rrf_k": RRF_K,
     }
+    if given:
+        result["also"] = also
+        if also_notes:
+            result["also_notes"] = also_notes
+    return result

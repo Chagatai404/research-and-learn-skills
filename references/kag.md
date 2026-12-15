@@ -28,6 +28,23 @@ it belongs to that scope: the concept's profile scope matches, or an in-scope
 document mentions it; a goal owned by another scope contributes nothing.
 `retrieve` labels each passage with the same provenance and confidence as `ask`.
 
+`retrieve "QUESTION" --also "TEXT"` (repeatable) searches each `--also` text like
+the question and fuses its ranked list with the question's, each with the same
+weight. Pass the key terms in English, the same terms in the material's other
+language, and one sentence a good answer would contain, all written from the
+question before seeing results. Notes in one language and questions in another
+then still meet. On 40 labelled questions, with texts written by an agent that
+did not see the answers, hit@5 rose from 18/40 to 28/40. On an index of
+about 118,000 passages a search took about 0.5 s with three texts and 0.1 s
+without (median). At most 5 texts of up to 300 characters are searched. A text
+with no search terms, or the same terms as the question or an earlier text, is
+skipped. The output lists the searched texts under `also` and every skipped or
+shortened text under `also_notes`. A passage found through a text says
+`lexical match on --also` in `why`, and a concept named only in a text has
+`"from_also": true`. Without `--also` the output is unchanged, except that a
+question with a dotless ı also searches the same word with i (so "kapısı" finds
+"KAPISI" and "kapisi").
+
 `ask` and `retrieve` return a passage once when several files have the same
 SHA-256, and list the other locations in `duplicate_locators`. One distinct
 document returns at most 3 passages while other documents still match. Any
