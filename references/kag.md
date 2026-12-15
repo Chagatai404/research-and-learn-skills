@@ -165,6 +165,8 @@ Each call receives a fresh lease, including calls that reuse the same `--holder 
 After a lease expires and another call reserves the page, a submission with the old lease
 cannot replace different text. The current holder's submission replaces unverified text written
 under an expired lease without `--replace`, but not text that was checked or verified since.
+A submission without the lease counts as a separate correction, so the current holder then
+needs `--replace` for that page; always copy the lease.
 The response includes the holder and expiry.
 
 By default, batches go to new folders under `~/.research-and-learn/transcribe`.

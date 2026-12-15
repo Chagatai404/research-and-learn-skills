@@ -785,6 +785,46 @@ class RetryTests(SafetyBase):
             self.assertEqual(transcripts.sync_items(db, "cli"), [])
 
 
+class ReplaceRetryTests(SafetyBase):
+    def replacing(self, failures):
+        """os.replace that refuses the transcript file `failures` times, as Windows does while it is read."""
+        real, refused = transcripts.os.replace, []
+
+        def replace(source, target):
+            if Path(target).name == f"{key(1)}.json" and len(refused) < failures:
+                refused.append(target)
+                raise PermissionError(5, "Access is denied")
+            return real(source, target)
+        return replace, refused
+
+    def test_a_briefly_refused_replace_is_retried_and_saved(self):
+        # R2-5: another process reading the file makes os.replace fail for a moment on Windows.
+        self.seed([key(1)])
+        self.submit([self.entry(1, "first text")])
+        replace, refused = self.replacing(2)
+        with patch.object(transcripts.os, "replace", side_effect=replace), \
+                patch.object(transcripts.time, "sleep") as slept:
+            result = self.submit([self.entry(1, "second text")], replace=True)
+        self.assertNotIn("export_warning", result)
+        self.assertEqual(len(refused), 2)
+        self.assertEqual([call.args[0] for call in slept.call_args_list], [0.01, 0.02])
+        self.assertEqual(self.on_disk(1)["text"], "second text")
+        self.assertEqual(list(self.folder.glob(".rl-transcript-*")), [])
+
+    def test_a_permanently_refused_replace_still_warns(self):
+        self.seed([key(1)])
+        self.submit([self.entry(1, "first text")])
+        replace, refused = self.replacing(100)
+        with patch.object(transcripts.os, "replace", side_effect=replace), \
+                patch.object(transcripts.time, "sleep") as slept:
+            result = self.submit([self.entry(1, "second text")], replace=True)
+        self.assertIn("Access is denied", result["export_warning"])
+        self.assertEqual(len(refused), transcripts.REPLACE_ATTEMPTS)
+        self.assertLessEqual(sum(call.args[0] for call in slept.call_args_list), 0.2)
+        self.assertEqual(self.on_disk(1)["text"], "first text")
+        self.assertEqual(list(self.folder.glob(".rl-transcript-*")), [])
+
+
 class CommandTests(SafetyBase):
     def test_cli_export_and_import_report_the_new_counts(self):
         parser = argparse.ArgumentParser()
